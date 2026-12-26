@@ -13,7 +13,6 @@
 #include "3rdparty/httplib.h"
 
 #include "closure.h"
-#include "offsets.h"
 #include "exploit.h"
 
 std::string compile_script(const std::string &source);
@@ -29,11 +28,18 @@ static NSString *unc_workspace() {
 
 static NSString *unc_path(lua_State *L, const char *rel) {
     NSString *p = [NSString stringWithUTF8String:(rel ? rel : "")];
-    NSString *full = [[unc_workspace() stringByAppendingPathComponent:p] stringByStandardizingPath];
-    NSString *wsResolved = [unc_workspace() stringByStandardizingPath];
-    if (![full hasPrefix:wsResolved])
+    if (!p || p.length == 0 || p.isAbsolutePath)
+        luaL_error(L, "path must be a non-empty relative path");
+
+    NSString *root = [[unc_workspace() stringByStandardizingPath] stringByResolvingSymlinksInPath];
+    NSString *full = [[root stringByAppendingPathComponent:p] stringByStandardizingPath];
+    NSString *resolved = [full stringByResolvingSymlinksInPath];
+    NSString *rootPrefix = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+    BOOL fullIsInside = [full isEqualToString:root] || [full hasPrefix:rootPrefix];
+    BOOL resolvedIsInside = [resolved isEqualToString:root] || [resolved hasPrefix:rootPrefix];
+    if (!fullIsInside || !resolvedIsInside)
         luaL_error(L, "path escapes workspace");
-    return full;
+    return resolved;
 }
 
 static int unc_readfile(lua_State *L) {
@@ -225,7 +231,8 @@ static int unc_islclosure(lua_State *L) {
 static int unc_isexecutorclosure(lua_State *L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     Closure *cl = clvalue(luaA_toobject(L, 1));
-    bool ours = cl->isC ? (cclosure_map.find(cl) != cclosure_map.end()) : true;
+    bool ours = cl->isC ? (cclosure_map.find(cl) != cclosure_map.end())
+                        : (executor_lclosures.find(cl) != executor_lclosures.end());
     lua_pushboolean(L, ours);
     return 1;
 }
@@ -251,15 +258,23 @@ static int unc_newcclosure(lua_State *L) {
 }
 
 static int unc_clonefunction(lua_State *L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    lua_pushvalue(L, 1);
-    return 1;
+    (void)L;
+    return luaL_error(L, "clonefunction is unavailable in this build");
 }
 
 // ------------------------------------------------------------------ misc / env
 
 static int unc_getgenv(lua_State *L) { lua_pushvalue(L, LUA_GLOBALSINDEX); return 1; }
-static int unc_getrenv(lua_State *L) { lua_pushvalue(L, LUA_GLOBALSINDEX); return 1; }
+static int unc_getrenv(lua_State *L) {
+    if (!rbx_original_globals) {
+        lua_pushnil(L);
+        return 1;
+    }
+    TValue value;
+    sethvalue(L, &value, rbx_original_globals);
+    luaA_pushobject(L, &value);
+    return 1;
+}
 static int unc_getreg(lua_State *L)  { lua_pushvalue(L, LUA_REGISTRYINDEX); return 1; }
 
 static int unc_compareinstances(lua_State *L) {
@@ -270,17 +285,13 @@ static int unc_compareinstances(lua_State *L) {
 }
 
 static int unc_setthreadidentity(lua_State *L) {
-    set_thread_identity(L, 0xFFFFFFFFFFFFFFFFull);
-    return 0;
+    (void)L;
+    return luaL_error(L, "thread identity access is unavailable in this build");
 }
 
 static int unc_getthreadidentity(lua_State *L) {
-    uintptr_t ud = (uintptr_t)L->userdata;
-    if (ud && *(uint64_t *)(ud + rbx::kCapabilities) == 0xFFFFFFFFFFFFFFFFull)
-        lua_pushinteger(L, 8);
-    else
-        lua_pushinteger(L, 0);
-    return 1;
+    (void)L;
+    return luaL_error(L, "thread identity access is unavailable in this build");
 }
 
 static int unc_identifyexecutor(lua_State *L) {
@@ -319,22 +330,86 @@ static int unc_loadstring(lua_State *L) {
     return 1;
 }
 
+static bool unc_split_url(const std::string &url, std::string &base, std::string &path) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return false;
+    size_t hostStart = scheme + 3;
+    size_t pathStart = url.find_first_of("/?#", hostStart);
+    base = pathStart == std::string::npos ? url : url.substr(0, pathStart);
+    if (pathStart == std::string::npos) {
+        path = "/";
+    } else if (url[pathStart] == '?') {
+        path = "/" + url.substr(pathStart);
+    } else if (url[pathStart] == '#') {
+        path = "/";
+    } else {
+        size_t fragment = url.find('#', pathStart);
+        path = url.substr(pathStart, fragment == std::string::npos ? fragment : fragment - pathStart);
+    }
+    return !base.empty();
+}
+
 static int unc_request(lua_State *L) {
     luaL_checktype(L, 1, LUA_TTABLE);
     lua_getfield(L, 1, "Url");
-    const char *url = luaL_checkstring(L, -1); lua_pop(L, 1);
+    std::string url = luaL_checkstring(L, -1); lua_pop(L, 1);
     lua_getfield(L, 1, "Method");
-    const char *method = luaL_optstring(L, -1, "GET"); lua_pop(L, 1);
-    std::string u = url;
-    size_t p = u.find("://"); size_t hs = (p == std::string::npos) ? 0 : p + 3;
-    size_t ps = u.find('/', hs);
-    std::string base = (ps == std::string::npos) ? u : u.substr(0, ps);
-    std::string path = (ps == std::string::npos) ? "/" : u.substr(ps);
-    httplib::Client cli(base.c_str());
-    cli.set_follow_location(true);
-    httplib::Result res = (strcasecmp(method, "POST") == 0)
-        ? cli.Post(path.c_str())
-        : cli.Get(path.c_str());
+    std::string method = luaL_optstring(L, -1, "GET"); lua_pop(L, 1);
+
+    httplib::Headers headers;
+    lua_getfield(L, 1, "Headers");
+    if (lua_istable(L, -1)) {
+        lua_pushnil(L);
+        while (lua_next(L, -2) != 0) {
+            const char *key = lua_tostring(L, -2);
+            const char *value = lua_tostring(L, -1);
+            if (key && value) headers.emplace(key, value);
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+
+    std::string body;
+    lua_getfield(L, 1, "Body");
+    size_t bodySize = 0;
+    const char *bodyData = lua_tolstring(L, -1, &bodySize);
+    if (bodyData) body.assign(bodyData, bodySize);
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "ContentType");
+    std::string contentType = luaL_optstring(L, -1, "application/octet-stream");
+    lua_pop(L, 1);
+
+    std::string base, path;
+    httplib::Result res;
+    std::string requestError;
+    if (!unc_split_url(url, base, path)) {
+        requestError = "invalid URL";
+    } else {
+        httplib::Client cli(base.c_str());
+        if (!cli.is_valid()) {
+            requestError = "unsupported URL scheme or host";
+        } else {
+            cli.set_follow_location(true);
+            cli.set_connection_timeout(5);
+            cli.set_read_timeout(15);
+            cli.set_write_timeout(15);
+            if (strcasecmp(method.c_str(), "GET") == 0)
+                res = cli.Get(path.c_str(), headers);
+            else if (strcasecmp(method.c_str(), "HEAD") == 0)
+                res = cli.Head(path.c_str(), headers);
+            else if (strcasecmp(method.c_str(), "POST") == 0)
+                res = cli.Post(path.c_str(), headers, body, contentType);
+            else if (strcasecmp(method.c_str(), "PUT") == 0)
+                res = cli.Put(path.c_str(), headers, body, contentType);
+            else if (strcasecmp(method.c_str(), "PATCH") == 0)
+                res = cli.Patch(path.c_str(), headers, body, contentType);
+            else if (strcasecmp(method.c_str(), "DELETE") == 0)
+                res = cli.Delete(path.c_str(), headers, body, contentType);
+            else
+                requestError = "unsupported HTTP method";
+            if (requestError.empty() && !res) requestError = "request failed";
+        }
+    }
     lua_newtable(L);
     if (res) {
         lua_pushinteger(L, res->status);           lua_setfield(L, -2, "StatusCode");
@@ -344,94 +419,45 @@ static int unc_request(lua_State *L) {
         lua_pushinteger(L, 0);    lua_setfield(L, -2, "StatusCode");
         lua_pushstring(L, "");    lua_setfield(L, -2, "Body");
         lua_pushboolean(L, false); lua_setfield(L, -2, "Success");
+        lua_pushstring(L, requestError.empty() ? "request failed" : requestError.c_str());
+        lua_setfield(L, -2, "Error");
     }
+    return 1;
+}
+
+static int unc_httpget(lua_State *L) {
+    std::string url = luaL_checkstring(L, 1);
+    std::string base, path;
+    if (!unc_split_url(url, base, path)) {
+        lua_pushnil(L);
+        lua_pushstring(L, "HttpGet: URL must include a scheme");
+        return 2;
+    }
+    httplib::Client cli(base.c_str());
+    if (!cli.is_valid()) {
+        lua_pushnil(L);
+        lua_pushstring(L, "HttpGet: unsupported URL scheme or host");
+        return 2;
+    }
+    cli.set_follow_location(true);
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(15);
+    cli.set_write_timeout(15);
+    httplib::Result res = cli.Get(path.c_str());
+    if (!res) {
+        lua_pushnil(L);
+        lua_pushstring(L, "HttpGet: request failed");
+        return 2;
+    }
+    lua_pushlstring(L, res->body.data(), res->body.size());
     return 1;
 }
 
 // ------------------------------------------------------------------ debug.*
 
-static void unc_push_tvalue(lua_State *L, const TValue *o) {
-    switch (o->tt) {
-        case LUA_TNIL:     lua_pushnil(L); break;
-        case LUA_TBOOLEAN: lua_pushboolean(L, o->value.b); break;
-        case LUA_TNUMBER:  lua_pushnumber(L, o->value.n); break;
-        case LUA_TSTRING:  { TString *s = (TString *)o->value.gc; lua_pushlstring(L, getstr(s), s->len); break; }
-        default:           lua_pushnil(L); break;
-    }
-}
-
-static int unc_dbg_getinfo(lua_State *L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure *cl = clvalue(luaA_toobject(L, 1));
-    lua_newtable(L);
-    lua_pushinteger(L, cl->nupvalues);            lua_setfield(L, -2, "nups");
-    if (cl->isC) {
-        lua_pushstring(L, "C");                   lua_setfield(L, -2, "what");
-        lua_pushinteger(L, -1);                   lua_setfield(L, -2, "linedefined");
-        lua_pushinteger(L, 0);                    lua_setfield(L, -2, "numparams");
-        lua_pushstring(L, "[C]");                 lua_setfield(L, -2, "source");
-    } else {
-        Proto *p = cl->l.p;
-        lua_pushstring(L, "Lua");                 lua_setfield(L, -2, "what");
-        lua_pushinteger(L, p->linedefined);       lua_setfield(L, -2, "linedefined");
-        lua_pushinteger(L, p->numparams);         lua_setfield(L, -2, "numparams");
-        lua_pushboolean(L, p->is_vararg);         lua_setfield(L, -2, "is_vararg");
-        if (p->source) lua_pushlstring(L, getstr(p->source), p->source->len); else lua_pushstring(L, "=?");
-        lua_setfield(L, -2, "source");
-    }
-    return 1;
-}
-
-static int unc_dbg_getconstants(lua_State *L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure *cl = clvalue(luaA_toobject(L, 1));
-    luaL_argcheck(L, !cl->isC, 1, "Lua function expected");
-    Proto *p = cl->l.p;
-    lua_newtable(L);
-    for (int i = 0; i < p->sizek; i++) {
-        lua_pushinteger(L, i + 1);
-        unc_push_tvalue(L, &p->k[i]);
-        lua_settable(L, -3);
-    }
-    return 1;
-}
-
-static int unc_dbg_getconstant(lua_State *L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    int idx = (int)luaL_checkinteger(L, 2);
-    Closure *cl = clvalue(luaA_toobject(L, 1));
-    luaL_argcheck(L, !cl->isC, 1, "Lua function expected");
-    Proto *p = cl->l.p;
-    if (idx < 1 || idx > p->sizek) { lua_pushnil(L); return 1; }
-    unc_push_tvalue(L, &p->k[idx - 1]);
-    return 1;
-}
-
-static int unc_dbg_getprotos(lua_State *L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure *cl = clvalue(luaA_toobject(L, 1));
-    luaL_argcheck(L, !cl->isC, 1, "Lua function expected");
-    Proto *p = cl->l.p;
-    lua_newtable(L);
-    lua_pushinteger(L, p->sizep);
-    lua_setfield(L, -2, "n");
-    return 1;
-}
-
-static int unc_dbg_getupvalues(lua_State *L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure *cl = clvalue(luaA_toobject(L, 1));
-    lua_newtable(L);
-    lua_pushinteger(L, cl->nupvalues);
-    lua_setfield(L, -2, "n");
-    return 1;
-}
-
 static int unc_hookfunction(lua_State *L) {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    luaL_checktype(L, 2, LUA_TFUNCTION);
-    lua_pushvalue(L, 1);
-    return 1;
+    (void)L;
+    return luaL_error(L, "hookfunction is unavailable in this build");
 }
 
 // ------------------------------------------------------------------ registration
@@ -455,7 +481,7 @@ void register_unc(lua_State *L) {
         {"setthreadidentity", unc_setthreadidentity}, {"getthreadidentity", unc_getthreadidentity},
         {"setidentity", unc_setthreadidentity}, {"getidentity", unc_getthreadidentity},
         {"setclipboard", unc_setclipboard}, {"messagebox", unc_messagebox},
-        {"loadstring", unc_loadstring}, {"request", unc_request}, {"HttpGet", unc_loadstring},
+        {"loadstring", unc_loadstring}, {"request", unc_request}, {"HttpGet", unc_httpget},
         {"hookfunction", unc_hookfunction},
     };
     lua_pushvalue(L, LUA_GLOBALSINDEX);
@@ -477,24 +503,6 @@ void register_unc(lua_State *L) {
     lua_setfield(L, -2, "crypt");
     lua_pop(L, 1);
 
-    // debug.* extensions: never write into Roblox's readonly debug table.
-    // Build a writable shadow table whose metatable __index points at the
-    // original debug table so standard debug.* functions remain reachable.
-    lua_getglobal(L, "debug");          // original debug table (or nil)
-    int orig_debug = lua_gettop(L);
-    lua_newtable(L);                    // shadow
-    struct { const char *name; lua_CFunction fn; } dbg[] = {
-        {"getinfo", unc_dbg_getinfo}, {"getconstants", unc_dbg_getconstants},
-        {"getconstant", unc_dbg_getconstant}, {"getprotos", unc_dbg_getprotos},
-        {"getupvalues", unc_dbg_getupvalues},
-    };
-    for (auto &f : dbg) { pushcclosure(L, f.fn, f.name, 0); lua_setfield(L, -2, f.name); }
-    if (lua_type(L, orig_debug) == LUA_TTABLE) {
-        lua_newtable(L);                // metatable
-        lua_pushvalue(L, orig_debug);
-        lua_setfield(L, -2, "__index");
-        lua_setmetatable(L, -2);        // shadow.metatable = mt
-    }
-    lua_setfield(L, LUA_GLOBALSINDEX, "debug");
-    lua_pop(L, 1);                      // pop original debug table
+    // Keep Roblox's own debug table intact. The custom debug extensions read
+    // Proto fields that have not been verified for this Roblox build.
 }

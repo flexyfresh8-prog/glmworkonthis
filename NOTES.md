@@ -125,3 +125,22 @@ injects LC_LOAD_DYLIB. Slide = RobloxLib image (matched by name in dyld cb).
 Runtime unknowns remaining: bytecode version byte compat, opcode permutation
 (identity fallback active), capabilities offset in extraspace (+0x40 guess),
 whether luau_load env=0 arg is correct for this build.
+
+## Session 6 — startup crash and build delivery
+
+- Crash report resolves to an older `libgloop.dylib` that writes `_G`/`shared`
+  into the read-only Roblox globals table. Its `lua_setfield` ->
+  `luaG_readonlyerror` stack matches that path. The tested dylib UUID is
+  `92b53586-755b-3023-b94a-b4a2e1f910d5`; the checked-in source installs a
+  writable proxy before globals registration.
+- The crash report's RobloxLib UUID matches the workspace base binary, so the
+  displayed app patch version alone does not indicate an ABI mismatch.
+- Initialization is protected with Luau's raw protected-call boundary and is
+  queued onto the main dispatch queue after memory scanning. `_G` points to the
+  writable environment; `getrenv` exposes the original environment.
+- Custom debug Proto readers and placeholder clone/hook/identity helpers are
+  no longer exposed as if they were implemented. `HttpGet` is a real GET path;
+  `request` handles common methods, headers, bodies, and timeouts.
+- File paths are checked with directory-boundary and symlink resolution.
+- GitHub Actions workflow is at the repository root and checks the RobloxLib
+  UUID before injecting the dylib. `githubapikey.txt` is ignored by Git.

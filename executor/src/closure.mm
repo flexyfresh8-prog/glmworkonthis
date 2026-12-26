@@ -1,6 +1,7 @@
 #include "closure.h"
 
 std::unordered_map<Closure *, lua_CFunction> cclosure_map;
+std::unordered_set<Closure *> executor_lclosures;
 
 int call_handler(lua_State *L) {
     auto idx = cclosure_map.find(curr_func(L));

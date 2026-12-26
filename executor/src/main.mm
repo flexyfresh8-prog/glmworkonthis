@@ -6,6 +6,7 @@
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <string>
 
 #include "main.h"
 #include "exploit.h"
@@ -137,7 +138,10 @@ static char scriptBuf[8192] = "";
                                       ImVec2(-1, 140));
 
             if (ImGui::Button("Execute", ImVec2(-1, 30)) && exploit_state) {
-                execute_script(scriptBuf);
+                std::string source(scriptBuf);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    execute_script(source);
+                });
             }
 
             if (ImGui::CollapsingHeader("Debug Log", ImGuiTreeNodeFlags_DefaultOpen)) {
