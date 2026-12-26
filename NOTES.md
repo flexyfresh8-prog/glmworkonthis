@@ -1,0 +1,127 @@
+# ipadumo executor build — state checkpoint
+
+## Goal
+Build own Roblox iOS executor (full UNC), sideloaded unsigned IPA via GitHub Actions macOS.
+Base target: the Delta IPA in this folder = stock Roblox 2.750.2046-ish + injected libgloop.dylib (key-gated, UI remote — dead end for UI editing).
+
+## Key paths
+- App bundle: `extracted/Payload/Roblox.app/` (main `Roblox` bin 11MB, inject `@executable_path/libgloop.dylib` proves LC_LOAD_DYLIB injection works)
+- `Frameworks/RobloxLib.framework/RobloxLib` = 111,639,424 bytes, imagebase 0, stripped, no symbols
+  - __text addr/fileoff 0x4000 size 0x4dc7390
+  - __const 0x4ddd000 sz 0x6a0acb ; __cstring 0x547dad0 sz 0x3a9d20
+- Reference impl: `executor-ref/` = github.com/Leeksov/roblox-ios-executor (Substrate tweak, roothide-only; techniques port to dylib)
+  - docs/ABI_SPEC.md + docs/REVERSING.md = method; src/offsets.h = per-build addrs (NOT ours)
+  - entry hook: internal luau_load (arg1 = live lua_State*), task.defer exec, vendored Luau + BytecodeEncoder for Roblox-internal opcodes
+- Ghidra: project `C:\Users\nethula\ghidra_projects\gloop` analyzed libgloop.dylib only (17MB). Scripts in `C:\Users\nethula\ghidra_scripts\`
+- Anchor found: string `bytecode version mismatch` @ vmaddr/fileoff **0x5545d26** in RobloxLib (referenced by luau_load analog)
+- capstone 5.0.7 installed via pip
+
+## RE findings — RobloxLib 2.750.2046 (DONE)
+- Anchor `"%s: bytecode version mismatch (expected [%d..%d], got %d)"` @ **0x5545D22**; xref scanner `find_xrefs.py` (adrp+add pairs) found code ref at **0x18d35e0**
+- **luau_load = 0x18d2930** — sig `(x0=L lua_State*, x1=chunkname, x2=data, x3=size, x4=env)`, 5 args; wraps reader-callback loader 0x18be584 with reader fn **0x18d2a34**
+- Bytecode validator/parser entry = **0x18d3490** (reads version byte via cursor ptr, checks bytecode ver [3..0x64] & types ver [4..7], tail-calls parser **0x24a9ac4**); error reporter = 0x18b1220 (luaL_error-style, x0=L, x1=fmt)
+- 17 callers of luau_load; cluster 0x23db498–0x23db994 = script-context loaders, 0x18d2f10 ≈ loadstring builtin, 0x256ed68 another path
+- lua_State field hints seen: [L+0x18]=?, [L+0x68]=name/registry-ish ptr, [L+0x10] used w/ flag bit2, stack ops via 0x18bfe38/0x18be8cc (luaD_growstack-ish)
+- Tools written: `find_xrefs.py` (adrp+add string xrefs), `find_callers.py` (bl target callers) — both fast pure-python over __text
+
+## Session 2 progress (2026-…)
+- PAT from user = BAD CREDENTIALS (401) — needs fresh token to create/push `executor` repo
+- Scaffold created: `executor/` = copy of executor-ref sources + NEW: `src/hook.mm`+`substrate.h` (arm64 inline hook, no Substrate), `Makefile` (plain clang dylib build), `scripts/inject_dylib.py` (Mach-O LC_LOAD_DYLIB injector), `.github/workflows/build.yml` (macos-15: make → inject → repack IPA artifact; expects `Roblox.ipa` as `base` release asset)
+- **CRITICAL**: our build's lua_State layout DIFFERS from ref build (per-build shuffle confirmed). Vendored Luau headers in executor/src/3rdparty are patched to REF layout — MUST be re-patched to OUR layout (ABI_2750.md) or static_asserts fail / memory corrupts.
+- Found: luau_load-internal=0x18D2A34 (hook target, (L,ctx) sig matches ref), lua_newthread=0x18AF96C, luaE_newthread=0x18C8D30 (sizeof lua_State=0x88), GC alloc=0x18C62C8, raw alloc=0x18C5FD4, userthread cb = global_State+0x668 (runtime-read, not fixed addr)
+- Our lua_State map + all addrs in `executor/ABI_2750.md`
+
+## Next RE steps (priority order)
+1. Map userdata/extraspace ptr offset in lua_State (unmapped 0x58-0x67 region) + extraspace.capabilities offset — find userthread cb impl or lua_getthreaddata analog
+2. Re-patch vendored headers (lstate.h/lobject.h/lapi?) to OUR layout; fix static_asserts in exploit.mm
+3. Proto/LuaTable/Closure/TString layout verify for this build (parser 0x24A9AC4 write-order or emulation)
+4. Opcode permutation tables T1/T2 — find via bytecode parser's opcode translate or interpreter dispatch table
+5. rbx_gco_alloc adapter: our alloc sig (L,size,memcat,tag,?) vs vendored 3-arg call — wrap in exploit.mm or patch lmem.cpp
+6. Wire rbx_userthread at runtime: *(void**)(*(uintptr_t*)(L+0x18)+0x668) inside init_exploit before lua_newthread
+7. Then: GH repo (needs valid PAT) → CI build → sideload test → UNC
+
+## Later
+Dylib scaffold (LC_LOAD_DYLIB via insert_dylib/optool), GH Actions workflow unsigned IPA, state capture test, UNC functions, UI (Luau ScreenGui script or native overlay).
+
+## Session 3 — vendored Luau repatched to 2.750.2046 ABI
+
+- Reversed luaE_newthread (0x18C8D30) + stack_init + interpreter prologue +
+  resume path + lua_getthreaddata (0x18B2C80): full lua_State map for THIS build
+  (sizeof 0x88, field order differs from BOTH stock and the ref build).
+- CommonHeader = {memcat, tt, marked} — patched lobject.h.
+- lua_State + CallInfo rewritten in lstate.h; static_asserts updated in
+  exploit.mm; Proto/Closure/LuaTable/TString asserts disabled pending RE.
+- Allocator signatures adapted: rbx_gco_alloc now 4-arg (L,size,memcat,tag);
+  all 12 luaM_newgco call sites pass their LUA_T* tag.
+- rbx_userthread wired at runtime from global_State+0x668 (global=*(L+0x18)).
+- extraspace/userdata @ lua_State+0x60 confirmed; caps @ +0x40 inferred.
+- BytecodeEncoder identity fallback when kOpcodeT2==0.
+- Makefile: added CodeGen to LUAU_BUILD_SUBDIRS (needed by Luau::compile).
+- All VM .cpp sources pass clang++ -fsyntax-only on Windows.
+- Remaining hard RE: Proto/LuaTable/Closure/TString layouts, opcode perm tables,
+  capabilities offset — then CI build + sideload test.
+
+## Session 3b — layouts from constructors (pushed b10faaa)
+
+- Derived TString/LuaTable/Closure layouts from luaH_new/luaF_newL/Cclosure/
+  pushcclosure disasm; patched lobject.h Closure (union@0x18, env@0x10,
+  f@0x28, upvals@0x30 C / p@0x18 uprefs@0x20 L); c.debugname now TString*.
+- Interpreter prologue: ci+8=Proto*, Proto.k@0x60 (vendored k@0x78 WRONG),
+  ci->savedpc@0x20, dispatch@0x61E3950.
+- KEY REALIZATION: exec path uses vendored luau_load+luau_execute (self-
+  consistent, no opcode permutation needed) — but Roblox GC traverses our
+  objects with ROBLOX layouts, so Proto/UpVal/Udata/Buffer layouts must match
+  Roblox's or GC crashes. Proto RE is the critical remaining blocker.
+- All VM sources still pass syntax check after Closure repatch.
+
+
+## Session 4 — fake global_State architecture (pushed 3a3cc02)
+
+MAJOR PIVOT: vendored VM no longer shares Roblox global_State at all.
+- lua_State._rbxf08 (@0x08) = private global_State* (vglobal()); created via
+  vendored lua_newstate(exec_alloc) at init; propagated to coroutines.
+- ~130 'L->global->X' sites redirected to vglobal(L) — vendored strt, GC
+  fields, callbacks, errorjmp, metatable caches are now private.
+- L->global stays REAL Roblox global -> Roblox C closures (task.defer etc.)
+  keep working.
+- All executor allocations = calloc shims; objects never enter Roblox GC
+  pages. Vendored GC dormant (checkGC/barriers no-op, RBX_GC_DISABLED
+  early-returns, luaC_init marked=0). Bounded leak, acceptable.
+- Consequence: NO LONGER NEED Proto/UpVal/Udata/Buffer layouts from Roblox —
+  we never read Roblox-internal objects. Only LuaTable/TString/Closure/Proto
+  of OUR OWN objects matter (vendored layouts, unchanged).
+
+Remaining blockers:
+- Opcode permutation: does Roblox renumber Luau opcodes? If yes, BytecodeEncoder
+  needs T2 tables. Dispatch table @0x61e3000+0x950 can be dumped to compare
+  handler order vs stock Luau.
+- Capabilities offset inside extraspace (inferred +0x40).
+- exploit.mm can't be syntax-checked on Windows (needs iOS SDK) — review
+  manually before CI build.
+
+
+## Session 5 — native-load architecture + CI pipeline (pushed f0fb49d, 2326d7f)
+
+BREAKTHROUGH: scripts now load via ROBLOX's public luau_load (slide+0x18D2930,
+standard 5-arg sig verified by disasm). Roblox parser builds native Proto/
+Closure -> native interpreter runs them. Proto/LuaTable/TString RE no longer
+needed. set_proto_capabilities disabled (proto->userdata offset unknown on
+Roblox Protos; thread caps via extraspace remain).
+
+vglobal() redesigned AGAIN: lua_State+0x08 is LIVE (interpreter writes it in
+CALL path @0x18d76b4) -> per-thread pointer impossible. Now process-wide
+rbx_vglobal_state published before lua_newthread (every luaM_* alloc resolves
+vglobal; fallback L->global covers lua_newstate init window).
+
+Closure layout CONFIRMED for 2.750.2046 (luaF_newLclosure @0x18BFF5C +
+lua_pushcclosure @0x18B1294): size 0x30+nup*0x10, tt@1=7, nup@5, env@0x10,
+p/debugname@0x18, f@0x28, upvals@0x30. Matches existing asserts.
+
+CI: repo root IS project root (workflow paths fixed). Base release 'base'
+created (id 498350751), Roblox.ipa (Delta, decrypted cryptid=0) uploading.
+Workflow overwrites libgloop.dylib if present (no Mach-O patch needed) else
+injects LC_LOAD_DYLIB. Slide = RobloxLib image (matched by name in dyld cb).
+
+Runtime unknowns remaining: bytecode version byte compat, opcode permutation
+(identity fallback active), capabilities offset in extraspace (+0x40 guess),
+whether luau_load env=0 arg is correct for this build.
