@@ -1,0 +1,74 @@
+name: build-ipa
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      safe_mode:
+        description: 'Build safe-mode dylib (log only, no hooks)'
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build executor dylib
+        run: make clean all $(if ${{ inputs.safe_mode }},SAFE=1)
+
+      - name: Fetch Roblox.ipa release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p assets
+          ASSET_ID=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/base" | \
+            python3 -c "import json,sys; print([a['id'] for a in json.load(sys.stdin)['assets'] if a['name']=='Roblox.ipa'][0])") || true
+          if [ -z "$ASSET_ID" ]; then echo "NO_RELEASE_ASSET"; exit 0; fi
+          curl -sfL -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            -o assets/Roblox.ipa \
+            "https://api.github.com/repos/${{ github.repository }}/releases/assets/$ASSET_ID" || \
+            (rm -f assets/Roblox.ipa; echo "NO_RELEASE_ASSET")
+
+      - name: Inject dylib + repack IPA
+        run: |
+          set -e
+          if [ ! -f assets/Roblox.ipa ]; then
+            echo "::error::Upload Roblox.ipa as a release asset named 'base' first"
+            exit 1
+          fi
+          mkdir -p work && cd work
+          unzip -q ../assets/Roblox.ipa
+          APP=$(find Payload -maxdepth 1 -name '*.app' | head -1)
+          # Rebrand display name to "nth" (bundle id / executable unchanged)
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName nth" "$APP/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string nth" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName nth" "$APP/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled true" "$APP/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$APP/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$APP/Info.plist"
+          if [ -f "$APP/libgloop.dylib" ]; then
+            # Delta-style base: its LC_LOAD_DYLIB already loads libgloop.dylib —
+            # just replace the payload, no Mach-O patching needed.
+            cp ../build/libexecutor.dylib "$APP/libgloop.dylib"
+            echo "replaced existing libgloop.dylib"
+          else
+            cp ../build/libexecutor.dylib "$APP/"
+            python3 ../scripts/inject_dylib.py "$APP/Roblox" '@executable_path/libexecutor.dylib'
+            chmod +x "$APP/Roblox"
+          fi
+          rm -f ../assets/out.ipa
+          zip -qry ../assets/out.ipa Payload
+          echo "IPA ready: assets/out.ipa"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: executor-ipa
+          path: assets/out.ipa
+          retention-days: 30

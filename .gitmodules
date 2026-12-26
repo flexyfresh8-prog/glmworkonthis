@@ -1,6 +1,0 @@
-[submodule "executor"]
-	path = executor
-	url = https://github.com/flexyfresh8-prog/executor.git
-[submodule "executor-ref"]
-	path = executor-ref
-	url = https://github.com/Leeksov/roblox-ios-executor.git
