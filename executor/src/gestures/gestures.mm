@@ -22,15 +22,18 @@ static Gestures *instance;
     tap.numberOfTapsRequired = 2;
     tap.numberOfTouchesRequired = 3;
     [[UIApplication sharedApplication].keyWindow.rootViewController.view addGestureRecognizer:tap];
-    [tap addTarget:self action:@selector(showMenu)];
+    [tap addTarget:self action:@selector(toggleMenu)];
 }
 
-- (void)showMenu {
+- (void)toggleMenu {
     if (!_overlayView) {
         _overlayView = [[ImGuiDrawView alloc] init];
     }
-    [ImGuiDrawView showChange:true];
-    [[UIApplication sharedApplication].windows[0].rootViewController.view addSubview:_overlayView.view];
+    BOOL open = ![ImGuiDrawView menuVisible];
+    [ImGuiDrawView showChange:open];
+    if (open) {
+        [[UIApplication sharedApplication].windows[0].rootViewController.view addSubview:_overlayView.view];
+    }
 }
 
 @end

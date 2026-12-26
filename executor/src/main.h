@@ -3,5 +3,6 @@
 @interface ImGuiDrawView : UIViewController
 
 + (void)showChange:(BOOL)open;
++ (BOOL)menuVisible;
 
 @end
