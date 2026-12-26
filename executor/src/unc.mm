@@ -258,8 +258,8 @@ static int unc_newcclosure(lua_State *L) {
 }
 
 static int unc_clonefunction(lua_State *L) {
-    (void)L;
-    return luaL_error(L, "clonefunction is unavailable in this build");
+    luaL_error(L, "clonefunction is unavailable in this build");
+    return 0;
 }
 
 // ------------------------------------------------------------------ misc / env
@@ -285,13 +285,13 @@ static int unc_compareinstances(lua_State *L) {
 }
 
 static int unc_setthreadidentity(lua_State *L) {
-    (void)L;
-    return luaL_error(L, "thread identity access is unavailable in this build");
+    luaL_error(L, "thread identity access is unavailable in this build");
+    return 0;
 }
 
 static int unc_getthreadidentity(lua_State *L) {
-    (void)L;
-    return luaL_error(L, "thread identity access is unavailable in this build");
+    luaL_error(L, "thread identity access is unavailable in this build");
+    return 0;
 }
 
 static int unc_identifyexecutor(lua_State *L) {
@@ -456,8 +456,8 @@ static int unc_httpget(lua_State *L) {
 // ------------------------------------------------------------------ debug.*
 
 static int unc_hookfunction(lua_State *L) {
-    (void)L;
-    return luaL_error(L, "hookfunction is unavailable in this build");
+    luaL_error(L, "hookfunction is unavailable in this build");
+    return 0;
 }
 
 // ------------------------------------------------------------------ registration
