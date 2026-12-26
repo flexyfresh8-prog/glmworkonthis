@@ -44,7 +44,6 @@ struct PendingKeyRepeat { ImGuiKey key; int count; };
 static std::vector<PendingKeyRepeat> g_keyRepeats;   // held N frames (backspace etc.)
 static std::vector<ImGuiKey> g_momentaryKeys;        // single-frame presses (arrows etc.)
 static std::vector<ImGuiKey> g_frameKeyUps;          // released after the frame they went down
-static std::vector<ImGuiKey> g_heldMods;             // modifier keys held via hardware kb
 
 static void queueKeyRepeat(ImGuiKey key) {
     for (auto &kp : g_keyRepeats)
@@ -56,13 +55,7 @@ static void queueMomentaryKey(ImGuiKey key) {
     g_momentaryKeys.push_back(key);
 }
 
-static bool modifierKeyHeld(ImGuiKey key) {
-    for (ImGuiKey k : g_heldMods)
-        if (k == key) return true;
-    return false;
-}
-
-static bool imgui_key_for_press(NSString *key, ImGuiKey *out, bool *isModifier);
+static bool imgui_key_for_press(UIKey *key, ImGuiKey *out);
 
 @interface ExecutorInputView : UITextView <UITextViewDelegate>
 @end
@@ -130,7 +123,7 @@ static bool imgui_key_for_press(NSString *key, ImGuiKey *out, bool *isModifier);
         NSString *gone = [oldText substringWithRange:NSMakeRange(prefix, deleted)];
         __block int n = 0;
         [gone enumerateSubstringsInRange:NSMakeRange(0, gone.length)
-                                  options:NSStringEnumerationByComposedCharacterSequence
+                                  options:NSStringEnumerationByComposedCharacterSequences
                                usingBlock:^(NSString *s, NSRange r, NSRange e, BOOL *stop) { n++; }];
         for (int i = 0; i < n; i++) queueKeyRepeat(ImGuiKey_Backspace);
     }
@@ -142,30 +135,20 @@ static bool imgui_key_for_press(NSString *key, ImGuiKey *out, bool *isModifier);
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIEvent *)event {
     for (UIPress *press in presses) {
-        ImGuiKey key; bool isMod;
-        if (!imgui_key_for_press(press.key, &key, &isMod)) {
+        ImGuiKey key;
+        if (!imgui_key_for_press(press.key, &key)) {
             [super pressesBegan:[NSSet setWithObject:press] withEvent:event];
             continue;
         }
-        if (isMod) {
-            if (!modifierKeyHeld(key)) {
-                g_heldMods.push_back(key);
-                ImGui::GetIO().AddKeyEvent(key, true);
-            }
-        } else {
-            queueMomentaryKey(key);
-        }
+        queueMomentaryKey(key);
     }
 }
 
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIEvent *)event {
     for (UIPress *press in presses) {
-        ImGuiKey key; bool isMod;
-        if (!imgui_key_for_press(press.key, &key, &isMod) || !isMod) continue;
-        for (size_t i = 0; i < g_heldMods.size(); i++) {
-            if (g_heldMods[i] == key) { g_heldMods.erase(g_heldMods.begin() + i); break; }
-        }
-        ImGui::GetIO().AddKeyEvent(key, false);
+        ImGuiKey key;
+        if (imgui_key_for_press(press.key, &key))
+            ImGui::GetIO().AddKeyEvent(key, false);
     }
 }
 
@@ -174,31 +157,18 @@ static bool imgui_key_for_press(NSString *key, ImGuiKey *out, bool *isModifier);
 }
 @end
 
-static bool imgui_key_for_press(NSString *key, ImGuiKey *out, bool *isModifier) {
-    *isModifier = false;
-    if ([key isEqualToString:UIKeyInputUpArrow])    { *out = ImGuiKey_UpArrow; return true; }
-    if ([key isEqualToString:UIKeyInputDownArrow])  { *out = ImGuiKey_DownArrow; return true; }
-    if ([key isEqualToString:UIKeyInputLeftArrow])  { *out = ImGuiKey_LeftArrow; return true; }
-    if ([key isEqualToString:UIKeyInputRightArrow]) { *out = ImGuiKey_RightArrow; return true; }
-    if ([key isEqualToString:UIKeyInputPageUp])     { *out = ImGuiKey_PageUp; return true; }
-    if ([key isEqualToString:UIKeyInputPageDown])   { *out = ImGuiKey_PageDown; return true; }
-    if ([key isEqualToString:UIKeyInputHome])       { *out = ImGuiKey_Home; return true; }
-    if ([key isEqualToString:UIKeyInputEnd])        { *out = ImGuiKey_End; return true; }
-    if ([key isEqualToString:UIKeyInputEscape])     { *out = ImGuiKey_Escape; return true; }
-    if ([key isEqualToString:UIKeyInputDelete])     { *out = ImGuiKey_Backspace; return true; }
-    if ([key isEqualToString:@"\t"])                { *out = ImGuiKey_Tab; return true; }
-    if ([key isEqualToString:UIKeyInputLeftShift] || [key isEqualToString:UIKeyInputRightShift]) {
-        *out = ImGuiKey_ModShift; *isModifier = true; return true;
-    }
-    if ([key isEqualToString:UIKeyInputLeftControl] || [key isEqualToString:UIKeyInputRightControl]) {
-        *out = ImGuiKey_ModCtrl; *isModifier = true; return true;
-    }
-    if ([key isEqualToString:UIKeyInputLeftAlt] || [key isEqualToString:UIKeyInputRightAlt]) {
-        *out = ImGuiKey_ModAlt; *isModifier = true; return true;
-    }
-    if ([key isEqualToString:UIKeyInputLeftGUI] || [key isEqualToString:UIKeyInputRightGUI]) {
-        *out = ImGuiKey_ModSuper; *isModifier = true; return true;
-    }
+static bool imgui_key_for_press(UIKey *key, ImGuiKey *out) {
+    if ([key isEqual:UIKeyInputUpArrow])    { *out = ImGuiKey_UpArrow; return true; }
+    if ([key isEqual:UIKeyInputDownArrow])  { *out = ImGuiKey_DownArrow; return true; }
+    if ([key isEqual:UIKeyInputLeftArrow])  { *out = ImGuiKey_LeftArrow; return true; }
+    if ([key isEqual:UIKeyInputRightArrow]) { *out = ImGuiKey_RightArrow; return true; }
+    if ([key isEqual:UIKeyInputPageUp])     { *out = ImGuiKey_PageUp; return true; }
+    if ([key isEqual:UIKeyInputPageDown])   { *out = ImGuiKey_PageDown; return true; }
+    if ([key isEqual:UIKeyInputHome])       { *out = ImGuiKey_Home; return true; }
+    if ([key isEqual:UIKeyInputEnd])        { *out = ImGuiKey_End; return true; }
+    if ([key isEqual:UIKeyInputEscape])     { *out = ImGuiKey_Escape; return true; }
+    if ([key isEqual:UIKeyInputDelete])     { *out = ImGuiKey_Backspace; return true; }
+    if ([key isEqual:@"\t"])                { *out = ImGuiKey_Tab; return true; }
     return false;
 }
 
