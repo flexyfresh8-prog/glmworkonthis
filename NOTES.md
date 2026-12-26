@@ -142,5 +142,6 @@ whether luau_load env=0 arg is correct for this build.
   no longer exposed as if they were implemented. `HttpGet` is a real GET path;
   `request` handles common methods, headers, bodies, and timeouts.
 - File paths are checked with directory-boundary and symlink resolution.
-- GitHub Actions workflow is at the repository root and checks the RobloxLib
-  UUID before injecting the dylib. `githubapikey.txt` is ignored by Git.
+- GitHub Actions workflow is at the repository root, checks out the tracked
+  LFS base IPA, and verifies the RobloxLib UUID before injection.
+  `githubapikey.txt` is ignored by Git.

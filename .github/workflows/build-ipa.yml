@@ -22,31 +22,19 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - name: Build executor dylib
         working-directory: executor
         run: make clean all ${{ inputs.safe_mode && 'SAFE=1' || '' }}
 
-      - name: Fetch Roblox base IPA
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          mkdir -p assets
-          ASSET_ID=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/base" | \
-            python3 -c "import json,sys; print(next(a['id'] for a in json.load(sys.stdin)['assets'] if a['name']=='Roblox.ipa'))")
-          curl -sfL -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/octet-stream" \
-            -o assets/Roblox.ipa \
-            "https://api.github.com/repos/${{ github.repository }}/releases/assets/$ASSET_ID"
-
       - name: Verify base binary and inject dylib
         run: |
           set -euo pipefail
-          mkdir -p work
+          mkdir -p assets work
           cd work
-          unzip -q ../assets/Roblox.ipa
+          unzip -q ../Roblox.ipa
           APP=$(find Payload -maxdepth 1 -name '*.app' -print -quit)
           test -n "$APP"
           LIB="$APP/Frameworks/RobloxLib.framework/RobloxLib"
