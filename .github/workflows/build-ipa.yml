@@ -53,10 +53,15 @@ jobs:
           if [ -f "$APP/libgloop.dylib" ]; then
             cp ../executor/build/libexecutor.dylib "$APP/libgloop.dylib"
           else
-            cp ../executor/build/libexecutor.dylib "$APP/"
-            python3 ../executor/scripts/inject_dylib.py "$APP/Roblox" '@executable_path/libexecutor.dylib'
+            cp ../executor/build/libexecutor.dylib "$APP/libgloop.dylib"
+            python3 ../executor/scripts/inject_dylib.py "$APP/Roblox" '@executable_path/libgloop.dylib'
             chmod +x "$APP/Roblox"
           fi
+          DYLIB_ID=$(otool -D "$APP/libgloop.dylib" | tail -n 1 | tr -d '[:space:]')
+          test "$DYLIB_ID" = '@executable_path/libgloop.dylib' || {
+            echo "::error::Injected dylib install name does not match Roblox's load command"
+            exit 1
+          }
           cd ..
           (cd work && zip -qry ../assets/out.ipa Payload)
 

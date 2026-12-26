@@ -143,5 +143,5 @@ whether luau_load env=0 arg is correct for this build.
   `request` handles common methods, headers, bodies, and timeouts.
 - File paths are checked with directory-boundary and symlink resolution.
 - GitHub Actions workflow is at the repository root, checks out the tracked
-  LFS base IPA, and verifies the RobloxLib UUID before injection.
+  LFS base IPA, verifies the RobloxLib UUID, and checks the dylib install name.
   `githubapikey.txt` is ignored by Git.

@@ -14,7 +14,7 @@ CXXFLAGS := -std=c++17 -O2 -arch arm64 -isysroot $(SDK) -miphoneos-version-min=1
     -Wno-nontrivial-memcall -Wno-unused-but-set-variable $(LUAU_INCLUDE) -Isrc
 
 LDFLAGS := -dynamiclib -arch arm64 -isysroot $(SDK) -miphoneos-version-min=14.0 \
-    -install_name @executable_path/libexecutor.dylib \
+    -install_name @executable_path/libgloop.dylib \
     -framework Foundation -framework UIKit -framework Metal -framework MetalKit \
     -framework QuartzCore -framework CoreGraphics
 
