@@ -623,6 +623,25 @@ void luaM_freegco_(lua_State* L, GCObject* block, size_t osize, uint8_t memcat, 
 
 void* luaM_realloc_(lua_State* L, void* block, size_t osize, size_t nsize, uint8_t memcat)
 {
+    // ipadumo: when allocations are shimmed/redirected, EVERY block originates
+    // from rbx_raw_alloc (calloc or Roblox pages) — never from the vendored
+    // page lists. Routing reallocs through newblock/freeblock corrupts state
+    // (freeblock asserts on non-page memory). Mirror luaM_new_: allocate the
+    // new size through the same entry point and leak the old block, matching
+    // luaM_free_'s reclamation policy.
+    if (rbx_raw_alloc)
+    {
+        LUAU_ASSERT((osize == 0) == (block == NULL));
+        if (nsize == 0)
+            return NULL;
+        void* result = rbx_raw_alloc(L, nsize, memcat);
+        if (result == NULL)
+            luaD_throw(L, LUA_ERRMEM);
+        if (block && osize)
+            memcpy(result, block, osize < nsize ? osize : nsize);
+        return result;
+    }
+
     global_State* g = vglobal(L);
     LUAU_ASSERT((osize == 0) == (block == NULL));
 
