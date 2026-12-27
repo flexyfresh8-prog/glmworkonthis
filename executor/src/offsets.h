@@ -18,13 +18,9 @@ namespace rbx {
     constexpr uintptr_t kLuaCreatetable  = 0x18B1B1C; // void (L, narr, nrec) -> luaH_new
     constexpr uintptr_t kLuaSetmetatable = 0x18B2498; // int  (L, objindex)
 
-    // Bytecode pre-validator signature check. public_load -> 0x18D3490 calls
-    // parser 0x24A9AC4 then `cmp w0,#1; b.ne success` at 0x18D3604. Roblox
-    // treats ANY return != 1 as success; unsigned executor bytecode has no
-    // signature trailer so the parser returns 1 ("bytecode corrupted").
-    // Patch the conditional branch into an unconditional one.
-    constexpr uintptr_t kValidatorCaller       = 0x18D3490; // public_load's validator call site region
-    constexpr uintptr_t kValidatorCorruptCheck = 0x18D3604; // b.ne -> b (always success)
+    // Bytecode signature gate: public_load -> 0x18D3490 -> 0x24A9AC4 verifies
+    // end-relative XOR trailer magic (see append_signed_trailer in exploit.mm).
+    // __TEXT is NEVER patched — bypass is data-side via a forged trailer.
 
     // userthread cb is NOT a fixed addr — read from global_State+0x668 at runtime
     // (global = *(void**)(L + 0x18))
