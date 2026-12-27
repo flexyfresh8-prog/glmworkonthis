@@ -4,6 +4,7 @@
 
 #include "lgc.h"
 #include "lmem.h"
+#include "lstate.h"
 
 #include <string.h>
 
@@ -13,6 +14,16 @@
 // are pointer-based, so sharing the intern table is what makes values and
 // keys cross the VM boundary correctly. Resolved by exploit.mm.
 TString* (*rbx_luaS_newlstr)(lua_State*, const char*, size_t) = nullptr;
+
+// Only Roblox-owned threads may use the Roblox interner: it dereferences
+// L->global as a Roblox global_State, which the private fake global_State
+// (and states still being constructed before rbx_vglobal_state is set) is
+// not. Delegating there crashes inside luaS_newlstr's strt walk.
+static bool rbx_intern_active(lua_State* L)
+{
+    return rbx_luaS_newlstr && rbx_vglobal_state &&
+           L->global != (struct global_State*)rbx_vglobal_state;
+}
 
 unsigned int luaS_hash(const char* str, size_t len)
 {
@@ -119,7 +130,7 @@ TString* luaS_bufstart(lua_State* L, size_t size)
 
 TString* luaS_buffinish(lua_State* L, TString* ts)
 {
-    if (rbx_luaS_newlstr)
+    if (rbx_intern_active(L))
         return rbx_luaS_newlstr(L, ts->data, ts->len); // ts leaks; GC is disabled
     unsigned int h = luaS_hash(ts->data, ts->len);
     stringtable* tb = &vglobal(L)->strt;
@@ -155,7 +166,7 @@ TString* luaS_buffinish(lua_State* L, TString* ts)
 
 TString* luaS_newlstr(lua_State* L, const char* str, size_t l)
 {
-    if (rbx_luaS_newlstr)
+    if (rbx_intern_active(L))
         return rbx_luaS_newlstr(L, str, l);
     unsigned int h = luaS_hash(str, l);
     for (TString* el = vglobal(L)->strt.hash[lmod(h, vglobal(L)->strt.size)]; el != NULL; el = el->next)
