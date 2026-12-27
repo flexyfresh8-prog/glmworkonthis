@@ -4,6 +4,9 @@
 #include <string.h>
 #include <stdio.h>
 
+// Code-page patch helper (defined in exploit.mm).
+bool patch_code_page(void *addr, size_t len, const void *patch, size_t patch_len);
+
 // arm64 inline hook: overwrite first 16 bytes with
 //   ldr x16, #8 ; br x16 ; .quad replace
 // trampoline = copy of originals + jump back to target+16
@@ -25,7 +28,7 @@ static void *trampoline_alloc(size_t size) {
     void *p = nullptr;
     if (vm_allocate(mach_task_self(), (vm_address_t *)&p, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
         return nullptr;
-    // Allocate RW only; we flip to RX after writing the trampoline.  iOS rejects
+    // Allocate RW only; flip to RX after writing the trampoline.  iOS rejects
     // non-JIT rwx pages with CODESIGNING Invalid Page.
     if (vm_protect(mach_task_self(), (vm_address_t)p, size, false, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
         vm_deallocate(mach_task_self(), (vm_address_t)p, size);
@@ -54,22 +57,20 @@ bool MSHookFunction(void *symbol, void *replace, void **result) {
 
     if (result) *result = tramp;
 
-    // patch target: make page RW, write, restore to R-X (never leave rwx/rw-)
+    // patch target: use shared code-page helper (RW -> write -> RX restore).
     uint32_t patch[4] = {0x58000050, 0xD61F0200, 0, 0};
     *(uint64_t *)&patch[2] = (uint64_t)replace;
-    vm_address_t page = (vm_address_t)target & ~(vm_address_t)0x3FFF;
-    if (vm_protect(mach_task_self(), page, 0x4000, false, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
-        fprintf(stderr, "executor | hook: vm_protect RW failed at %p\n", target);
+    if (!patch_code_page(target, 16, patch, sizeof(patch))) {
+        fprintf(stderr, "executor | hook: patch_code_page failed at %p\n", target);
         return false;
     }
-    memcpy(target, patch, 16);
-    if (vm_protect(mach_task_self(), page, 0x4000, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
-        fprintf(stderr, "executor | hook: vm_protect RX restore failed at %p\n", target);
-        return false;
-    }
-    // Flush the trampoline to RX as well (it was allocated RW).
+
+    // Flush the trampoline page to RX as well (it was allocated RW).
     vm_address_t tramp_page = (vm_address_t)tramp & ~(vm_address_t)0x3FFF;
-    vm_protect(mach_task_self(), tramp_page, 0x4000, false, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (vm_protect(mach_task_self(), tramp_page, 0x4000, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        fprintf(stderr, "executor | hook: vm_protect RX failed on trampoline page %p\n", (void *)tramp_page);
+        return false;
+    }
     sys_icache_invalidate(target, 16);
     return true;
 }
