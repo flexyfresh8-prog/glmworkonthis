@@ -179,3 +179,24 @@ whether luau_load env=0 arg is correct for this build.
 - First CI run 52111628466 failed on missing forward declaration; fixed and
   rebuilt. Run 52111967701 success -> artifact executor-ipa ->
   Q:\nthv12.ipa (151,047,306 bytes).
+
+## Session 9 — nthv13 build (2026-12-27)
+
+- Root cause of nthv12 crash: execute_script pushed a vendored C closure via
+  lua_pushcclosurek -> luaS_new(debugname) -> vendored interner delegates to
+  ROBLOX luaS_newlstr (0x18C99F8 strt bucket load) -> PAC/data fault. Bootstrap
+  interns worked; execute-time intern did not.
+- Fix: exec_run_step runs under luaD_rawrunprotected (errorjmp only, no
+  CallInfo frame, no C closure). Pipeline: settop(0) -> ci==base_ci reset ->
+  checkstack -> cached pcall TValue (luaA_pushobject) -> rbx_public_load
+  ("=executor", env=0 -> L->gt proxy) -> vendored lua_pcall(L,1,MULTRET,0)
+  which calls Roblox pcall -> native Proto execution.
+- BUG A: g_bootstrap_done atomic; scanner skips scan/queue once set;
+  init_exploit early-outs; dispatch re-checks.
+- UNC: +getclipboard, HttpPost, getidentity/getthreadidentity/GetIdentity
+  (return 8); per-function + total registration logging.
+- PAT: githubapikey.txt token = 401 Bad credentials (STALE). Prompt PAT works
+  for REST/Git Data API; git smart-HTTP still rejects fine-grained PAT.
+  Pushed via Git Data API: remote main 91d2ebab.
+- CI run 52127918943 success -> Q:\nthv13.IPA (151,052,444 bytes).
+  On-device acceptance gates pending user test.
