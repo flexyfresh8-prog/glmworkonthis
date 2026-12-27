@@ -15,7 +15,7 @@
 #include "closure.h"
 #include "exploit.h"
 
-std::string compile_script(const std::string &source);
+// compile_script is declared in exploit.h (included above)
 
 // ------------------------------------------------------------------ workspace / filesystem
 
