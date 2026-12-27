@@ -163,3 +163,19 @@ whether luau_load env=0 arg is correct for this build.
   and table keys work across the VM boundary.
 - readonly is a bitfield (flags6 bit1); CodeGen offsetof sites use flags6.
 - nthv6.ipa built via Actions run 52084115002 -> Q:\nthv6.ipa.
+
+## Session 8 — nthv12 build (2026-12-27)
+
+- v12 = commits 9ee0ef5 (rbx_load lua_pcall fix) + forward-decl fix for
+  exec_run_step (clang error on macOS runner: used at line ~107, defined ~750).
+- PAT in githubapikey.txt / user-supplied fine-grained PAT: REST API OK
+  (contents/actions/release read+write via git/refs), but git smart-HTTP
+  rejects it ("invalid credentials") for both ls-remote and push.
+- Workaround: pushed commits via Git Data API (blobs -> trees -> commits ->
+  PATCH git/refs/heads/main). Remote SHAs differ from local (API timestamps)
+  but trees are IDENTICAL (remote main 39c8d24 tree == local HEAD tree
+  657fc478). Local main (7b44b9c) and remote diverge in SHA only — a future
+  credentialed `git push` will be non-fast-forward; reset or rebase then.
+- First CI run 52111628466 failed on missing forward declaration; fixed and
+  rebuilt. Run 52111967701 success -> artifact executor-ipa ->
+  Q:\nthv12.ipa (151,047,306 bytes).
