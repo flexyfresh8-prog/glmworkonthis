@@ -145,3 +145,21 @@ whether luau_load env=0 arg is correct for this build.
 - GitHub Actions workflow is at the repository root, checks out the tracked
   LFS base IPA, verifies the RobloxLib UUID, and checks the dylib install name.
   `githubapikey.txt` is ignored by Git.
+
+## Session 7 — LuaTable ABI fix + Roblox string interning (pushed 9647fa8)
+
+- ROOT CAUSE of "task is nil": vendored LuaTable header was the REFERENCE
+  build's layout. Re-derived OUR layout from luaH_new(0x18CDC58),
+  luaH_getstr(0x18CDFB0), luaH_getnum(0x18CDEEC), luaV_gettable(0x18D5010),
+  lua_setsafeenv(0x18B1CBC), lua_setreadonly(0x18CF1E4):
+  nodemask8@3, lsizenode@4, safeenv@5, flags@6(bit1=readonly), tmcache@7,
+  sizearray@8, lastfree@0xC, node@0x10, array@0x18, gclist@0x20, metatable@0x28.
+  LuaNode=0x20 {val@0,key.value@0x10,extra@0x18,tt:4|next:28@0x1C} confirmed.
+- luaH_get=0x18CE094, luaH_getstr=0x18CDFB0, luaH_getnum=0x18CDEEC,
+  luaV_gettable=0x18D5010, lua_getfield~=0x18B1640, dummynode=0x4FA9200,
+  notfound-node=0x4FA90C8, TString.hash@0x10 confirmed.
+- luaS_newlstr=0x18C999C: vendored luaS_newlstr/luaS_buffinish now delegate
+  to it (rbx_luaS_newlstr) so strings are Roblox-interned — pointer-equality
+  and table keys work across the VM boundary.
+- readonly is a bitfield (flags6 bit1); CodeGen offsetof sites use flags6.
+- nthv6.ipa built via Actions run 52084115002 -> Q:\nthv6.ipa.
