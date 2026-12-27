@@ -19,8 +19,12 @@ namespace rbx {
     constexpr uintptr_t kLuaSetmetatable = 0x18B2498; // int  (L, objindex)
 
     // Bytecode signature gate: public_load -> 0x18D3490 -> 0x24A9AC4 verifies
-    // end-relative XOR trailer magic (see append_signed_trailer in exploit.mm).
-    // __TEXT is NEVER patched — bypass is data-side via a forged trailer.
+    // end-relative XOR trailer magic. __TEXT is NEVER patched. The reader
+    // (0x18D2A34) only uses ctx.size for the validator; parsing is driven by
+    // the offset cursor, so rbx_load claims a small size while passing the
+    // exact bytecode pointer and briefly clears flag868 bit0 in writable
+    // __DATA so small-blob exemption applies.
+    constexpr uintptr_t kSigFlag868 = 0x64FB868; // __DATA FFvar mode selector
 
     // userthread cb is NOT a fixed addr — read from global_State+0x668 at runtime
     // (global = *(void**)(L + 0x18))

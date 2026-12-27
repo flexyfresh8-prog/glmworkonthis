@@ -200,3 +200,53 @@ whether luau_load env=0 arg is correct for this build.
   Pushed via Git Data API: remote main 91d2ebab.
 - CI run 52127918943 success -> Q:\nthv13.IPA (151,052,444 bytes).
   On-device acceptance gates pending user test.
+
+## Session 10 — signature-gate bypass via forged trailer (no __TEXT patch)
+
+- nthv13/vm_protect(RX) restore fails kr=2 (KERN_PROTECTION_FAILURE) on iOS
+  TXM/AMFI arm64e; executing patched __TEXT = CODESIGNING Invalid Page kill.
+  ALL __TEXT patching removed: patch_bytecode_validator_check,
+  verify_validator_code_pages, code_addr_is_executable, stop_exploit_scanner,
+  g_validator_patch_attempted deleted; kValidator* offsets removed.
+- ROOT CAUSE of load failures found by disassembling RobloxLib:
+  public_load 0x18D2930 -> generic loader 0x18BE584 -> reader 0x18D2A34 ->
+  validator 0x18D3490 -> gate 0x24A9AC4 (NOT the parser — an obfuscated
+  signature verifier). Real undump = reader's own proto loop via 0x18D3788.
+- verify_blob 0x24AA7FC runs 3 end-relative XOR checks on the blob:
+    chk_-0x28 (0x24AAF64, size>=0x28): data[N-0x28+i]^data[N-0x20+i] ==
+      {0x32,0xc4,0x6a,0x94}  -> returns 0 on match
+    chk_-0x18 (0x24AAEE4, size>=0x18): data[N-0x4+i]^data[N-0x18+i] ==
+      {0x32,0xc4,0x6a,X}     -> returns X (4th byte) on match else -1
+    chk_-0x48 (0x24AAE64, size>=0x48): same vs N-0x48..N-0x45, flag868==1 path
+  verify_blob returns 0 ONLY when chk_-0x28 passes AND sig checks == -1
+  (w19 bit31 -> w19=0). Status 0 -> gate table maps to w20==0 -> load OK.
+- BYPASS: append_signed_trailer() in exploit.mm appends 0x48 zero bytes to a
+  copy of the blob in rbx_load and writes {0x32,0xc4,0x6a,0x94} at N-0x28.
+  -0x18/-0x48 fields stay zero => sig checks return -1, -0x28 returns 0,
+  verify_blob -> 0, gate -> success. Luau parser ignores trailing bytes
+  (Roblox's own signed blobs carry trailers).
+- sigptr_helper 0x24AA798 (only other verify_blob caller, from 0x23DD514)
+  returns data+size-0x20 on status 0 — feeds a 0x10-byte hash/cache-key path,
+  reads our zeroed trailer; not a hard gate.
+- Flag bytes (all __DATA,__data, runtime FFvars): 0x64FB868 mode selector,
+  0x64FB808, 0x64FB820 telemetry gate — left untouched.
+- exec_run_step: added final lua_settop(L,0) before LUA_OK.
+- On-device acceptance gates still pending: bootstrap on menu + in-game,
+  print("ok") status=0, 488-byte GUI script green OK label.
+- nthv17 built: pushed via Git Data API (commit 51eca5a), CI run 52148189423
+  success -> Q:\nthv17.ipa (151,053,631 bytes) + local nthv17.ipa.
+
+## Session 11 — nthv18 loader/globals fixes
+
+- BUG1 (trailer crash): removed append_signed_trailer entirely. Disasm of
+  reader 0x18D2A34 shows ctx.size is consumed ONLY by validator 0x18D3490;
+  the proto parser walks an offset cursor through data with no size bound.
+  rbx_load now passes the exact bytecode pointer but claims size=1 and briefly
+  clears flag868 bit0 (__DATA 0x64FB868, writable) around public_load so the
+  small-blob exemption applies; flag is restored immediately after the call.
+  No trailer bytes, no inflated length.
+- BUG2 (copied=1): globals copy switched rawgetfield -> getfield. Roblox
+  globals resolve through the environment metatable __index, so raw lookup
+  saw almost nothing. Proxy metatable __index still points at original_gt as
+  fallback; log now notes fallback is active.
+- offsets.h: added rbx::kSigFlag868 = 0x64FB868.
