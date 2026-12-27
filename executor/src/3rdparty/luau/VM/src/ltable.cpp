@@ -25,6 +25,8 @@
 
 #include "ltable.h"
 
+#include <mach/mach.h>
+
 #include "lstate.h"
 #include "ldebug.h"
 #include "lgc.h"
@@ -51,6 +53,44 @@ const LuaNode luaH_dummynode = {
 };
 
 #define dummynode (&luaH_dummynode)
+
+// The executor VM reads Roblox-native tables whose node pointer can be NULL
+// or stale (observed: SIGSEGV reading node[0].key at 0x1c inside luaH_get).
+// Treat a null node array as an empty table instead of dereferencing it.
+static bool table_node_missing(const LuaTable* t)
+{
+    return t->node == NULL;
+}
+
+// The executor and Roblox keep separate string intern tables, so the
+// content-compare fallback in luaH_getstr must dereference TString pointers
+// that belong to the OTHER runtime. Those pointers can be garbage when the
+// table layout assumption is wrong, so validate through vm_read_overwrite
+// before touching the object. Returns the string length on success.
+static bool probe_foreign_tstring(const TString* ts, unsigned int* len_out)
+{
+    if (!ts || ((uintptr_t)ts & 7))
+        return false;
+
+    uint8_t hdr[0x18];
+    vm_size_t out_size = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)ts, sizeof(hdr),
+                          (vm_address_t)hdr, &out_size) != KERN_SUCCESS ||
+        out_size != sizeof(hdr))
+        return false;
+
+    // CommonHeader.tt @ +1 must be LUA_TSTRING; len @ +0x14 must be sane.
+    if (hdr[1] != LUA_TSTRING)
+        return false;
+
+    unsigned int len;
+    memcpy(&len, hdr + 0x14, sizeof(len));
+    if (len > (1u << 20))
+        return false;
+
+    *len_out = len;
+    return true;
+}
 
 // hash is always reduced mod 2^k
 #define hashpow2(t, n) (gnode(t, lmod((n), sizenode(t))))
@@ -603,6 +643,8 @@ static TValue* newkey(lua_State* L, LuaTable* t, const TValue* key)
 */
 const TValue* luaH_getnum(LuaTable* t, int key)
 {
+    if (table_node_missing(t))
+        return luaO_nilobject;
     // (1 <= key && key <= t->sizearray)
     if (unsigned(key) - 1 < unsigned(t->sizearray))
         return &t->array[key - 1];
@@ -629,6 +671,8 @@ const TValue* luaH_getnum(LuaTable* t, int key)
 */
 const TValue* luaH_getstr(LuaTable* t, TString* key)
 {
+    if (table_node_missing(t))
+        return luaO_nilobject;
     LuaNode* n = hashstr(t, key);
     for (;;)
     { // check whether `key' is somewhere in the chain
@@ -652,8 +696,24 @@ const TValue* luaH_getstr(LuaTable* t, TString* key)
                 continue;
 
             TString* candidateKey = tsvalue(gkey(candidate));
-            if (candidateKey->len == key->len &&
-                memcmp(candidateKey->data, key->data, key->len) == 0)
+            unsigned int candidateLen = 0;
+            if (!probe_foreign_tstring(candidateKey, &candidateLen) ||
+                candidateLen != key->len)
+                continue;
+
+            // The payload can extend past the probed header; read it through
+            // vm_read_overwrite as well so a short/garbage allocation can't
+            // fault memcmp.
+            if (key->len > 4096)
+                continue;
+            uint8_t payload[0x18 + 4096];
+            vm_size_t payload_size = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidateKey,
+                                  (vm_size_t)(candidateLen + 0x18),
+                                  (vm_address_t)payload, &payload_size) != KERN_SUCCESS ||
+                payload_size != (vm_size_t)(candidateLen + 0x18))
+                continue;
+            if (memcmp(payload + 0x18, key->data, key->len) == 0)
                 return gval(candidate);
         }
     }
@@ -666,6 +726,8 @@ const TValue* luaH_getstr(LuaTable* t, TString* key)
 */
 const TValue* luaH_get(LuaTable* t, const TValue* key)
 {
+    if (table_node_missing(t))
+        return luaO_nilobject;
     switch (ttype(key))
     {
     case LUA_TNIL:
