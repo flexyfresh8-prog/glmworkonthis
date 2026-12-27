@@ -1978,7 +1978,8 @@ struct Compiler
         uint8_t reg = targetTemp ? target : allocReg(expr, 1);
 
         // Optimization: when all items are record fields, use template tables to compile expression
-        if (arraySize == 0 && indexSize == 0 && hashSize == recordSize && recordSize >= 1 && recordSize <= BytecodeBuilder::TableShape::kMaxLength)
+        // ipadumo: gated to O1+ — DUPTABLE/LBC_CONSTANT_TABLE postdate Roblox 2.750's parser
+        if (options.optimizationLevel >= 1 && arraySize == 0 && indexSize == 0 && hashSize == recordSize && recordSize >= 1 && recordSize <= BytecodeBuilder::TableShape::kMaxLength)
         {
             BytecodeBuilder::TableShape shape;
 
