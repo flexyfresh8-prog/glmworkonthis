@@ -471,28 +471,42 @@ typedef struct LuaNode
     }
 
 // clang-format off
-// PATCHED to Roblox ABI (sizeof 0x30). node/metatable SWAPPED vs stock (node@0x10, metatable@0x20).
-// Verified via luaH_new(sub_43D581C)/luaH_clone(sub_43D6524): node@0x10=&dummynode, array@0x18, metatable@0x20.
+// PATCHED to RobloxLib 2.750.2046 ABI (sizeof 0x30). Derived from luaH_new
+// (0x18CDC58), luaH_getstr (0x18CDFB0), luaH_getnum (0x18CDEEC),
+// luaV_gettable (0x18D5010), lua_setsafeenv (0x18B1CBC) and lua_setreadonly
+// (0x18CF1E4) in OUR RobloxLib. Header bytes: nodemask8@3, lsizenode@4,
+// safeenv@5, flags@6 (bit1 = readonly), tmcache@7 (0xFF = all metamethods
+// absent). node/metatable/gclist order DIFFERS from the reference build:
+// gclist@0x20, metatable@0x28.
 typedef struct LuaTable
 {
     CommonHeader;       // 0x00
-    uint8_t tmcache;    // 0x03  1<<p means tagmethod(p) is not present
-    uint8_t readonly;   // 0x04  sandboxing feature to prohibit writes to table
-    uint8_t lsizenode;  // 0x05  log2 of size of `node' array (luaH_new sets 0xFF for empty)
-    uint8_t safeenv;    // 0x06  environment doesn't share globals with other scripts
-    uint8_t nodemask8;  // 0x07  (1<<lsizenode)-1, truncated to 8 bits
+    uint8_t nodemask8;  // 0x03  (1<<lsizenode)-1, truncated to 8 bits
+    uint8_t lsizenode;  // 0x04  log2 of size of `node' array (0xFF-ish sentinel unused)
+    uint8_t safeenv;    // 0x05
+    union
+    {
+        uint8_t flags6; // 0x06  bit1 = readonly (lua_setreadonly 0x18CF1E4)
+        struct
+        {
+            uint8_t _unused0 : 1;
+            uint8_t readonly : 1;
+            uint8_t _unused2_7 : 6;
+        };
+    };
+    uint8_t tmcache;    // 0x07  1<<p means tagmethod(p) is not present
 
     int sizearray; // 0x08  size of `array' array
     union
     {
-        int lastfree;  // 0x0C
+        int lastfree;  // 0x0C  free-slot cursor, init = sizenode
         int aboundary;
     };
 
     LuaNode* node;              // 0x10  (empty -> &dummynode)
     TValue* array;              // 0x18  array part
-    struct LuaTable* metatable; // 0x20
-    GCObject* gclist;           // 0x28
+    GCObject* gclist;           // 0x20
+    struct LuaTable* metatable; // 0x28
 } LuaTable;
 // clang-format on
 

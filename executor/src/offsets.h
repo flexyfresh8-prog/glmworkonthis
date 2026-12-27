@@ -6,6 +6,7 @@ namespace rbx {
     constexpr uintptr_t kLuauLoad    = 0x18D2A34; // internal load (L, ctx) — capture hook
     constexpr uintptr_t kPublicLoad  = 0x18D2930; // public luau_load (L,name,data,size,env)
     constexpr uintptr_t kLuaNewthread= 0x18AF96C;
+    constexpr uintptr_t kLuaSNewlstr  = 0x18C999C; // (L,str,len)->TString*, interns into Roblox strt
     constexpr uintptr_t kGcoAlloc    = 0x18C62C8; // (L,size,memcat,tag,?) paged GC alloc
     constexpr uintptr_t kRawAlloc    = 0x18C5FD4; // (L,size) paged raw alloc
 

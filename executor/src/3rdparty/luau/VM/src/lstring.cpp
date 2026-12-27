@@ -7,6 +7,13 @@
 
 #include <string.h>
 
+// When the Roblox runtime is attached, route interning through its own
+// luaS_newlstr (slide + kLuaSNewlstr) so executor strings are the SAME
+// interned objects scripts see. Luau string equality and table-key matching
+// are pointer-based, so sharing the intern table is what makes values and
+// keys cross the VM boundary correctly. Resolved by exploit.mm.
+TString* (*rbx_luaS_newlstr)(lua_State*, const char*, size_t) = nullptr;
+
 unsigned int luaS_hash(const char* str, size_t len)
 {
     // Note that this hashing algorithm is replicated in BytecodeBuilder.cpp, BytecodeBuilder::getStringHash
@@ -112,6 +119,8 @@ TString* luaS_bufstart(lua_State* L, size_t size)
 
 TString* luaS_buffinish(lua_State* L, TString* ts)
 {
+    if (rbx_luaS_newlstr)
+        return rbx_luaS_newlstr(L, ts->data, ts->len); // ts leaks; GC is disabled
     unsigned int h = luaS_hash(ts->data, ts->len);
     stringtable* tb = &vglobal(L)->strt;
     int bucket = lmod(h, tb->size);
@@ -146,6 +155,8 @@ TString* luaS_buffinish(lua_State* L, TString* ts)
 
 TString* luaS_newlstr(lua_State* L, const char* str, size_t l)
 {
+    if (rbx_luaS_newlstr)
+        return rbx_luaS_newlstr(L, str, l);
     unsigned int h = luaS_hash(str, l);
     for (TString* el = vglobal(L)->strt.hash[lmod(h, vglobal(L)->strt.size)]; el != NULL; el = el->next)
     {
