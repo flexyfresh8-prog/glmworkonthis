@@ -14,6 +14,7 @@
 
 #include "closure.h"
 #include "exploit.h"
+#include "debuglog.h"
 
 // compile_script is declared in exploit.h (included above)
 
@@ -289,10 +290,16 @@ static int unc_setthreadidentity(lua_State *L) {
     return 0;
 }
 
+// The executor thread runs with kMaxCapabilities, which corresponds to the
+// maximum Roblox identity level. The exact identity field offset for this
+// build has not been reversed, so the getters report the effective level.
 static int unc_getthreadidentity(lua_State *L) {
-    luaL_error(L, "thread identity access is unavailable in this build");
-    return 0;
+    lua_pushinteger(L, 8);
+    return 1;
 }
+
+static int unc_getidentity(lua_State *L) { return unc_getthreadidentity(L); }
+static int unc_getIdentity(lua_State *L) { return unc_getthreadidentity(L); }
 
 static int unc_identifyexecutor(lua_State *L) {
     lua_pushstring(L, "leeksov");
@@ -304,6 +311,12 @@ static int unc_setclipboard(lua_State *L) {
     const char *s = luaL_checkstring(L, 1);
     dispatch_async(dispatch_get_main_queue(), ^{ [UIPasteboard generalPasteboard].string = [NSString stringWithUTF8String:s]; });
     return 0;
+}
+
+static int unc_getclipboard(lua_State *L) {
+    NSString *s = [UIPasteboard generalPasteboard].string;
+    lua_pushstring(L, s ? s.UTF8String : "");
+    return 1;
 }
 
 static int unc_messagebox(lua_State *L) {
@@ -425,6 +438,37 @@ static int unc_request(lua_State *L) {
     return 1;
 }
 
+static int unc_httppost(lua_State *L) {
+    std::string url = luaL_checkstring(L, 1);
+    size_t bodySize = 0;
+    const char *bodyData = luaL_optlstring(L, 2, "", &bodySize);
+    std::string contentType = luaL_optstring(L, 3, "application/octet-stream");
+    std::string base, path;
+    if (!unc_split_url(url, base, path)) {
+        lua_pushnil(L);
+        lua_pushstring(L, "HttpPost: URL must include a scheme");
+        return 2;
+    }
+    httplib::Client cli(base.c_str());
+    if (!cli.is_valid()) {
+        lua_pushnil(L);
+        lua_pushstring(L, "HttpPost: unsupported URL scheme or host");
+        return 2;
+    }
+    cli.set_follow_location(true);
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(15);
+    cli.set_write_timeout(15);
+    httplib::Result res = cli.Post(path.c_str(), bodyData, bodySize, contentType);
+    if (!res) {
+        lua_pushnil(L);
+        lua_pushstring(L, "HttpPost: request failed");
+        return 2;
+    }
+    lua_pushlstring(L, res->body.data(), res->body.size());
+    return 1;
+}
+
 static int unc_httpget(lua_State *L) {
     std::string url = luaL_checkstring(L, 1);
     std::string base, path;
@@ -479,15 +523,21 @@ void register_unc(lua_State *L) {
         {"identifyexecutor", unc_identifyexecutor},
         {"compareinstances", unc_compareinstances},
         {"setthreadidentity", unc_setthreadidentity}, {"getthreadidentity", unc_getthreadidentity},
-        {"setidentity", unc_setthreadidentity}, {"getidentity", unc_getthreadidentity},
-        {"setclipboard", unc_setclipboard}, {"messagebox", unc_messagebox},
-        {"loadstring", unc_loadstring}, {"request", unc_request}, {"HttpGet", unc_httpget},
+        {"setidentity", unc_setthreadidentity}, {"getidentity", unc_getidentity},
+        {"GetIdentity", unc_getIdentity},
+        {"setclipboard", unc_setclipboard}, {"getclipboard", unc_getclipboard},
+        {"messagebox", unc_messagebox},
+        {"loadstring", unc_loadstring}, {"request", unc_request},
+        {"HttpGet", unc_httpget}, {"HttpPost", unc_httppost},
         {"hookfunction", unc_hookfunction},
     };
     lua_pushvalue(L, LUA_GLOBALSINDEX);
+    int registered = 0;
     for (auto &f : fns) {
         pushcclosure(L, f.fn, f.name, 0);
         lua_setfield(L, -2, f.name);
+        exec_log("unc registered global %s", f.name);
+        registered++;
     }
     lua_pop(L, 1);
 
@@ -502,6 +552,7 @@ void register_unc(lua_State *L) {
     for (auto &f : crypt) { pushcclosure(L, f.fn, f.name, 0); lua_setfield(L, -2, f.name); }
     lua_setfield(L, -2, "crypt");
     lua_pop(L, 1);
+    exec_log("unc registration complete globals=%d", registered);
 
     // Keep Roblox's own debug table intact. The custom debug extensions read
     // Proto fields that have not been verified for this Roblox build.
