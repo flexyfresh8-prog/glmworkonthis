@@ -10,6 +10,21 @@ namespace rbx {
     constexpr uintptr_t kGcoAlloc    = 0x18C62C8; // (L,size,memcat,tag,?) paged GC alloc
     constexpr uintptr_t kRawAlloc    = 0x18C5FD4; // (L,size) paged raw alloc
 
+    // Roblox C API (lapi) — used to build the globals proxy inside Roblox's
+    // own GC/allocator instead of the vendored calloc shim.
+    constexpr uintptr_t kLuaGetfield     = 0x18B1640; // int (L, idx, k)  -> luaV_gettable
+    constexpr uintptr_t kLuaRawgetfield  = 0x18B1764; // int (L, idx, k)  -> luaH_getstr raw
+    constexpr uintptr_t kLuaSetfield     = 0x18B2010; // void (L, idx, k) -> luaV_settable
+    constexpr uintptr_t kLuaCreatetable  = 0x18B1B1C; // void (L, narr, nrec) -> luaH_new
+    constexpr uintptr_t kLuaSetmetatable = 0x18B2498; // int  (L, objindex)
+
+    // Bytecode pre-validator signature check. public_load -> 0x18D3490 calls
+    // parser 0x24A9AC4 then `cmp w0,#1; b.ne success` at 0x18D3604. Roblox
+    // treats ANY return != 1 as success; unsigned executor bytecode has no
+    // signature trailer so the parser returns 1 ("bytecode corrupted").
+    // Patch the conditional branch into an unconditional one.
+    constexpr uintptr_t kValidatorCorruptCheck = 0x18D3604; // b.ne -> b (always success)
+
     // userthread cb is NOT a fixed addr — read from global_State+0x668 at runtime
     // (global = *(void**)(L + 0x18))
     constexpr uintptr_t kUserthreadCb = 0x668; // global_State offset of cb
