@@ -241,10 +241,14 @@ whether luau_load env=0 arg is correct for this build.
 - BUG1 (trailer crash): removed append_signed_trailer entirely. Disasm of
   reader 0x18D2A34 shows ctx.size is consumed ONLY by validator 0x18D3490;
   the proto parser walks an offset cursor through data with no size bound.
-  rbx_load now passes the exact bytecode pointer but claims size=1 and briefly
-  clears flag868 bit0 (__DATA 0x64FB868, writable) around public_load so the
-  small-blob exemption applies; flag is restored immediately after the call.
-  No trailer bytes, no inflated length.
+  Blob method 0x24A9D7C skips verify_blob completely when flag868 bit0==0 AND
+  ctx.size<0x118 (returns small-blob code 1 before any end-relative tail
+  check); gate table emulation maps code 1 -> w20=0 -> load OK. rbx_load now
+  keeps the exact bytecode bytes, claims a fixed 0x48 (>= max tail offset,
+  <0x118), pads the private wire copy to 0x48 when the real blob is smaller,
+  and clears/restores flag868 bit0 (__DATA 0x64FB868, writable) around
+  public_load via RAII with patch/restore logging. No trailer bytes, no
+  inflated length.
 - BUG2 (copied=1): globals copy switched rawgetfield -> getfield. Roblox
   globals resolve through the environment metatable __index, so raw lookup
   saw almost nothing. Proxy metatable __index still points at original_gt as

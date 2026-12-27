@@ -21,9 +21,9 @@ namespace rbx {
     // Bytecode signature gate: public_load -> 0x18D3490 -> 0x24A9AC4 verifies
     // end-relative XOR trailer magic. __TEXT is NEVER patched. The reader
     // (0x18D2A34) only uses ctx.size for the validator; parsing is driven by
-    // the offset cursor, so rbx_load claims a small size while passing the
-    // exact bytecode pointer and briefly clears flag868 bit0 in writable
-    // __DATA so small-blob exemption applies.
+    // the offset cursor. rbx_load claims a fixed 0x48-byte size (<0x118, >=
+    // max tail offset) and briefly clears flag868 bit0 in writable __DATA so
+    // the blob method's small-blob exemption skips verify_blob.
     constexpr uintptr_t kSigFlag868 = 0x64FB868; // __DATA FFvar mode selector
 
     // userthread cb is NOT a fixed addr — read from global_State+0x668 at runtime
