@@ -23,6 +23,7 @@ namespace rbx {
     // treats ANY return != 1 as success; unsigned executor bytecode has no
     // signature trailer so the parser returns 1 ("bytecode corrupted").
     // Patch the conditional branch into an unconditional one.
+    constexpr uintptr_t kValidatorCaller       = 0x18D3490; // public_load's validator call site region
     constexpr uintptr_t kValidatorCorruptCheck = 0x18D3604; // b.ne -> b (always success)
 
     // userthread cb is NOT a fixed addr — read from global_State+0x668 at runtime

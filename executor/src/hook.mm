@@ -45,7 +45,8 @@ bool MSHookFunction(void *symbol, void *replace, void **result) {
             return false;
         }
 
-    uint8_t *tramp = (uint8_t *)trampoline_alloc(0x1000);
+    static constexpr size_t kTrampolineSize = 0x4000;
+    uint8_t *tramp = (uint8_t *)trampoline_alloc(kTrampolineSize);
     if (!tramp) return false;
 
     memcpy(tramp, target, 16);
@@ -55,22 +56,26 @@ bool MSHookFunction(void *symbol, void *replace, void **result) {
     t[1] = 0xD61F0200;                    // br x16
     *(uint64_t *)(t + 2) = (uint64_t)target + 16;
 
-    if (result) *result = tramp;
+    // Flip the trampoline to RX before touching the target. If this fails,
+    // deallocate it so no rw- executable page is left behind.
+    if (vm_protect(mach_task_self(), (vm_address_t)tramp, kTrampolineSize,
+                   false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        fprintf(stderr, "executor | hook: vm_protect RX failed on trampoline page %p\n", (void *)tramp);
+        vm_deallocate(mach_task_self(), (vm_address_t)tramp, kTrampolineSize);
+        return false;
+    }
+    sys_icache_invalidate(tramp, 32);
 
     // patch target: use shared code-page helper (RW -> write -> RX restore).
     uint32_t patch[4] = {0x58000050, 0xD61F0200, 0, 0};
     *(uint64_t *)&patch[2] = (uint64_t)replace;
     if (!patch_code_page(target, 16, patch, sizeof(patch))) {
         fprintf(stderr, "executor | hook: patch_code_page failed at %p\n", target);
+        vm_deallocate(mach_task_self(), (vm_address_t)tramp, kTrampolineSize);
         return false;
     }
 
-    // Flush the trampoline page to RX as well (it was allocated RW).
-    vm_address_t tramp_page = (vm_address_t)tramp & ~(vm_address_t)0x3FFF;
-    if (vm_protect(mach_task_self(), tramp_page, 0x4000, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
-        fprintf(stderr, "executor | hook: vm_protect RX failed on trampoline page %p\n", (void *)tramp_page);
-        return false;
-    }
     sys_icache_invalidate(target, 16);
+    if (result) *result = tramp;
     return true;
 }
