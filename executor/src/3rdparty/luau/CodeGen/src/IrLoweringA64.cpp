@@ -1793,7 +1793,7 @@ void IrLoweringA64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         Label fresh; // used when guard aborts execution or jumps to a VM exit
         RegisterA64 temp = regs.allocTemp(KindA64::w);
-        build.ldrb(temp, mem(regOp(inst.a), offsetof(LuaTable, readonly)));
+        build.ldrb(temp, mem(regOp(inst.a), offsetof(LuaTable, flags6)));
         build.cbnz(temp, getTargetLabel(inst.b, fresh));
         finalizeTargetLabel(inst.b, fresh);
         break;

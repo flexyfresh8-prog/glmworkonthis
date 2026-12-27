@@ -1571,7 +1571,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         break;
     }
     case IrCmd::CHECK_READONLY:
-        build.cmp(byte[regOp(inst.a) + offsetof(LuaTable, readonly)], 0);
+        build.cmp(byte[regOp(inst.a) + offsetof(LuaTable, flags6)], 0);
         jumpOrAbortOnUndef(ConditionX64::NotEqual, inst.b, next);
         break;
     case IrCmd::CHECK_NO_METATABLE:
