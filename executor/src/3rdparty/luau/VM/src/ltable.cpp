@@ -638,6 +638,26 @@ const TValue* luaH_getstr(LuaTable* t, TString* key)
             break;
         n += gnext(n);
     }
+
+    // The executor and Roblox use separate string intern tables. A string
+    // key created by one runtime therefore won't have the same pointer (or
+    // necessarily the same hash) as an equal key stored by the other.
+    if (t->node != dummynode && t->lsizenode <= MAXBITS)
+    {
+        unsigned int count = 1u << t->lsizenode;
+        for (unsigned int i = 0; i < count; ++i)
+        {
+            LuaNode* candidate = gnode(t, i);
+            if (!ttisstring(gkey(candidate)))
+                continue;
+
+            TString* candidateKey = tsvalue(gkey(candidate));
+            if (candidateKey->len == key->len &&
+                memcmp(candidateKey->data, key->data, key->len) == 0)
+                return gval(candidate);
+        }
+    }
+
     return luaO_nilobject;
 }
 
