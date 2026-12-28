@@ -399,6 +399,7 @@ static int exec_luau_assert_handler(const char *expr, const char *file, int line
 
 void __attribute__((constructor)) initialize() {
     exec_log_init();
+    exec_install_crash_handler();
     Luau::assertHandler() = exec_luau_assert_handler;
     exec_log("dylib loaded (pid %d)", getpid());
 #ifdef EXECUTOR_SAFE_MODE

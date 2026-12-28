@@ -254,3 +254,27 @@ whether luau_load env=0 arg is correct for this build.
   saw almost nothing. Proxy metatable __index still points at original_gt as
   fallback; log now notes fallback is active.
 - offsets.h: added rbx::kSigFlag868 = 0x64FB868.
+
+## Session 12 — nthv18b loader signature-gate bypass
+
+- Crash forensics: added exec_install_crash_handler() (debuglog.mm) —
+  sigaction SIGSEGV/SIGBUS/SIGILL/SIGABRT/SIGTRAP dumps pc/lr/sp/fault to
+  executor_debug.log via async-safe write, then re-raises.
+- rbx_load rewritten around the REAL gate chain (public_load 0x18D2930 ->
+  generic loader 0x18BE584 -> reader 0x18D2A34 -> validator 0x18D3490 ->
+  gate 0x24A9AC4 -> blob method 0x24A9D7C -> verify_blob 0x24AA7FC):
+  * real_len < 0x118: EXACT len, unmodified buffer, flag868 bit0 cleared
+    (small-blob exemption, no trailer, no padding).
+  * real_len >= 0x118: forged 0x48 trailer on private copy, claim
+    real+0x48. Parser is offset-driven and never sees a length.
+- Trailer forge (append_signature_trailer): chk_-0x18 returns status 1
+  (N-0x18..N-0x15={0x32,0xc4,0x6a,0x01}, N-4..N-1=0); trailer hash
+  *(u32*)(N-8)^*(u32*)(N-0x18)=0x74171870 via N-8..N-5=0x757ddc42 LE.
+  chk_-0x28 cannot match in this build (ldur s0 = 4 bytes -> high compare
+  bytes always 0) and is bypassed anyway when verify status w19=1.
+- New __DATA guards (all restore after load, old/new logged):
+  flag808 (0x64FB808) forced 0 when ==1 — status-1 blobs pass only when
+  flag808 != 1; verifymax (0x64FB7F0 s32) forced INT_MAX — blob method
+  requires status <= threshold before trailer parse.
+- Session-10 trailer was status-0 -> hash-whitelist path (0x24AAB38),
+  likely why it failed; status-1 -> flag808 path skips the whitelist.

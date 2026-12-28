@@ -4,6 +4,10 @@
 #include <ctime>
 #include <pthread.h>
 #include <string>
+#include <signal.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "debuglog.h"
 
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -91,4 +95,53 @@ std::string exec_log_snapshot() {
     std::string copy = g_log_ring;
     pthread_mutex_unlock(&g_log_mutex);
     return copy;
+}
+
+// Last-resort crash forensics: the Roblox loader has crashed inside
+// public_load with no diagnostics. Capture PC/LR/SP/fault address to the
+// debug log before re-raising so the default crash reporter still runs.
+// Uses only async-signal-safe calls (snprintf, open, write, close).
+static void exec_crash_dump(int sig, siginfo_t *info, void *uc) {
+    void *pc = nullptr;
+    void *lr = nullptr;
+    void *sp = nullptr;
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    if (uc) {
+        ucontext_t *u = (ucontext_t *)uc;
+        pc = (void *)u->uc_mcontext->__ss.__pc;
+        lr = (void *)u->uc_mcontext->__ss.__lr;
+        sp = (void *)u->uc_mcontext->__ss.__sp;
+    }
+#endif
+    void *far = info ? info->si_addr : nullptr;
+    char buf[384];
+    int n = snprintf(buf, sizeof(buf),
+                     "CRASH sig=%d pc=%p lr=%p sp=%p fault=%p pid=%d thread=%p\n",
+                     sig, pc, lr, sp, far, getpid(), (void *)pthread_self());
+    if (n > 0) {
+        if (!g_log_path.empty()) {
+            int fd = open(g_log_path.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+            if (fd >= 0) {
+                (void)!write(fd, buf, (size_t)n);
+                close(fd);
+            }
+        }
+        (void)!write(STDERR_FILENO, buf, (size_t)n);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void exec_install_crash_handler() {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = exec_crash_dump;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGTRAP, &sa, nullptr);
+    exec_log("crash handler installed");
 }
