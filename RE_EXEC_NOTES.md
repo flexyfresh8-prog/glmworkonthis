@@ -308,3 +308,19 @@ Decompiled logic:
   `Success`, and a `Headers` table exposing exact and lower-cased header names;
   clipboard and messagebox marshal UIKit access to the main thread and handle
   root-view-controller presentation.
+
+## 13. Loader retry with conditional 72-byte trailer (nthv21)
+
+- Exact-length load (trailer=0) still succeeds for small/dialect chunks, but
+  for bytecode >= threshold (~256-512B) public_load returns status=1
+  "executor: bytecode corrupted" without the footer.
+- `rbx_load` now tries exact-length first; only on status=1 does it discard
+  the error value (`lua_settop(L, top_before)`) and retry the same compiled
+  bytes on a private copy with `append_signature_trailer()` appending the
+  valid 0x48-byte trailer (`kSigTrailerSize = 0x48`):
+  - N-0x28..N-0x15 strided pattern `{0x32,0xc4,0x6a,0x94}` and
+    N-0x18..N-0x15 `{0x32,0xc4,0x6a,0x01}`;
+  - N-8..N-5 = `0x757ddc42` LE so `*(u32*)(N-8) ^ *(u32*)(N-0x18) == 0x74171870`.
+- Claimed/wire length = real_len + 0x48 on retry; flags/sigverifymax guards
+  are re-arm/restore around the retry. Small blobs that pass trailer=0 never
+  get the footer appended, avoiding the earlier small+72 parser crash.

@@ -21,8 +21,10 @@ namespace rbx {
 
     // Bytecode signature gate: public_load -> 0x18D3490 -> 0x24A9AC4 maps
     // blob-method 0x24A9D7C codes 0,1,2 -> FAIL and 3..10 -> PASS.
-    // Exact-length invariant: ALWAYS pass the compiled bytecode itself with
-    // claimed_len == real_len == wire_len and NO appended trailer/padding.
+    // Exact-length first: compiled bytecode itself with claimed_len ==
+    // real_len == wire_len and NO appended trailer/padding. On status=1
+    // ("bytecode corrupted") rbx_load retries with the forged 0x48-byte
+    // signature trailer appended (threshold-dependent, retry-only).
     // blobs < 0x118 return gate code 1 (FAIL) when flag868 bit0 is clear, so
     // compile_script pads the SOURCE and recompiles until bytecode >= 0x118.
     // We clear flag868 bit0, force flag808=0, force sigverifymax=INT_MAX and
