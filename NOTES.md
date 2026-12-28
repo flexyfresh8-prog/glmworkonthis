@@ -278,3 +278,16 @@ whether luau_load env=0 arg is correct for this build.
   requires status <= threshold before trailer parse.
 - Session-10 trailer was status-0 -> hash-whitelist path (0x24AAB38),
   likely why it failed; status-1 -> flag808 path skips the whitelist.
+
+## Session 13 — nthv21: CallInfo field order fix (lapi asserts)
+
+- On-device nthv21 log: pipeline + defer+load succeeded, then print("hi")
+  emitted `[LUAU_ASSERT] idx <= L->ci->top - L->base` and
+  `L->top < L->ci->top` inside exec_print_wrapper.
+- ROOT CAUSE: Roblox native luaD_precall 0x18e0834 writes CallInfo
+  base@0x00, proto@0x08, func@0x10, top@0x18. Our patched lstate.h had
+  top@0x00 and base@0x18 (swapped). Vendored lapi api_check read base as
+  top -> `ci->top - L->base == 0`. Fixed CallInfo struct order + static_asserts.
+- Pushed with all current sources (exploit.mm, lstate.h, unc/debuglog/hook/
+  main/offsets, NOTES/RE docs) as one Git Data API commit; built via Actions
+  artifact executor-ipa; saved as nthv20.ipa and copied to Q:\nthv20.ipa.

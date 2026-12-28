@@ -53,15 +53,18 @@ typedef struct stringtable
 ** the `flags` field in CallInfo contains internal execution flags that are important for pcall/etc, see LUA_CALLINFO_*
 */
 // clang-format off
-// PATCHED to Roblox ABI (sizeof 0x30). Verified via correctstack(sub_43C7538), stack_init(sub_43D1700),
-// luaD_resume(sub_43C8024), and the INTERPRETER dispatch (sub_43D99D8: base=[ci+0x18], savedpc=[ci+0x20]):
-// top@0x00, func@0x10, base@0x18, savedpc@0x20, flags@0x2C.
+// PATCHED to Roblox ABI (sizeof 0x30). Verified via luaD_precall 0x18e0834:
+// stp base, proto, [ci] (base@0x00, proto@0x08); stp func, top, [ci+0x10]
+// (func@0x10, top@0x18); savedpc@0x20, nresults@0x28, flags@0x2C.
+// NOTE: base/top were previously SWAPPED (top@0x00, base@0x18), which made
+// vendored lapi asserts (index2addr/api_incr_top) fail inside Roblox-created
+// native C-call frames (output hooks invoked by the deferred script).
 typedef struct CallInfo
 {
-    StkId top;                  // 0x00 top for this function
+    StkId base;                 // 0x00 base for this function CONFIRMED (luaD_precall)
     void* _rbxproto;            // 0x08 Proto*/Closure* cache — deref'd +0x60 in interpreter [inferred]
     StkId func;                 // 0x10 function index in the stack CONFIRMED
-    StkId base;                 // 0x18 base for this function
+    StkId top;                  // 0x18 top for this function CONFIRMED (luaD_precall, interpreter limit)
     const Instruction* savedpc; // 0x20  CONFIRMED (read by the interpreter as the pc)
     int nresults;               // 0x28 relocated from stock 0x08 [inferred]
     unsigned int flags;         // 0x2C CONFIRMED call frame flags, see LUA_CALLINFO_*
