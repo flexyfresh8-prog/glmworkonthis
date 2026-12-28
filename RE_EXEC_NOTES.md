@@ -150,3 +150,161 @@ does); cached pcall/defer TValues already carry valid `c.cont`.
   error string; always `lua_settop(L,0)` after the protected call.
 - No RobloxLib `__TEXT` pages are patched/vm_protected; bytecode length is not inflated
   for small blobs (`real_len=67`, trailer=0, sigverifymax bypass intact).
+
+## 7. Exact-length loader / signature gate (nthv20, Ghidra 12.2 raw slices)
+
+All addresses below are RobloxLib 2.750.2046 imagebase-0 vmaddrs. Evidence:
+`decomp_ver.txt`, `decomp_lhi.txt`, `decomp_llo.txt`, `gate.txt`,
+`verify_blob.txt`, `parse_sig.txt.utf8`, `parse_18d2930.txt`,
+`parse_18d2a34.txt`, `parse_18d3490.txt`, `parse_24a9ac4.txt`, `blob_method.txt`.
+
+### 7.1 Loader call chain
+
+- `public_load = 0x18D2930(L, name, data, size, env)` wraps the real loader
+  `0x18D2A34(L, ctx)` in Roblox's `luaD_rawrunprotected`.
+- `0x18D2A34` parses the blob with an offset cursor and calls the validator
+  `0x18D3490`. The parser's offset walk never consumes `ctx.size` as an end
+  bound; `ctx.size` is used by the validator only.
+- `0x18D3490` requires `0x24A9AC4(L, name, data, size, env) == 1` before the
+  bytecode parser accepts the chunk.
+- `0x24A9AC4` calls `0x24A9D7C` (blob method) and maps its return code through
+  the jump table at `0x510EECC/0x510EED6/0x510EEE0`:
+  - codes `0, 1, 2` -> `0x24A9AC4` returns false (loader FAIL),
+  - codes `3..10` -> `0x24A9AC4` returns true (loader PASS).
+  This is the opposite of the earlier "0 means success" assumption.
+
+### 7.2 `0x24A9D7C` blob-method return codes
+
+Decompiled logic:
+
+1. Early small-blob / null-code FAIL path:
+   `((flag868 & 1) == 0 && size < 0x118) || data == NULL || data[0] == 0`
+   returns **1** (gate FAIL).
+2. Otherwise `status = verify_blob(0x24AA7FC)(...)`; stored through `*out`.
+3. `status < 0` returns **3** (gate PASS), except when
+   `(flag868 & (size < 0x100)) != 0` returns **1**.
+4. `status > [0x64FB7F0]` (`sigverifymax`, s32) returns **4** (PASS).
+5. `status > 2` returns **5** (PASS).
+6. `status == 0/1/2` enter the hash/trailer paths:
+   - status 1: requires hash match `0x74171870` and `[0x64FB808] != 1`,
+     otherwise FAIL (returns 0);
+   - status 0: hash whitelist `0x24AAB38`;
+   - status 2: requires `flag868 == 1` and `[0x64FB820] == 0`.
+
+### 7.3 `verify_blob 0x24AA7FC` and end-relative checks
+
+- `0x24AA7FC` dispatches `0x24AAE64` (size >= 0x48, flag868==1 path),
+  `0x24AAEE4` (size >= 0x18), `0x24AAF64` (size >= 0x28), and the CRCs.
+- `0x24AAEE4`: returns `0xFFFFFFFF` when `size < 0x18` or `data[0] == 0`;
+  otherwise XORs `data[N-4..N-1]` with `data[N-0x18..N-0x15]` and only
+  returns the 4th byte when the first three bytes equal `{0x32,0xc4,0x6a}`.
+  For ordinary compiled bytecode (not coincidentally ending in that XOR
+  pattern) `verify_blob` therefore returns a **negative** status.
+- With `flag868` bit0 cleared (so `flag868 != 1` and bit0==0) and `size >= 0x118`:
+  `0x24A9D7C` -> status negative -> code **3** -> `0x24A9AC4` true ->
+  loader PASS, with an **exact-length** buffer and **no trailer/padding**.
+- `SigFlag868Guard` clears only bit0 of `0x64FB868` around `public_load`;
+  `SigFlag808Guard` (0x64FB808) and `SigVerifyMaxGuard` (0x64FB7F0 = INT_MAX)
+  are retained as defensive guards and restored after the load.
+
+### 7.4 Small-blob threshold and compile-time only padding
+
+- Because the small-blob path returns 1 (FAIL) when `size < 0x118`, the
+  compiled bytecode itself must be `>= 0x118` bytes. No bytes are appended to
+  the loader wire buffer.
+- `compile_script` compiles the user source first; if the resulting bytecode is
+  `< 0x118`, it recompiles with a harmless prepended block:
+  `do local __exec_bc_pad = "<320 chars>" end` before the original source.
+  The padding only changes the compiler's constant/string pool and dead local
+  block (O0 emits it), so the returned chunk semantics are unchanged. Verified
+  locally with `luau_dump.exe`: `return 1+1` is 48B (dbg1) / 58B? baseline,
+  with the 256-char pad block it is 323B (dbg1) / 312B (dbg0), both >=0x118;
+  `local`/`if false` variants also stay >=0x118 at O0.
+- Final invariant in `rbx_load`: `claimed_len == real_len == wire_len`,
+  `trailer = 0` for every script.
+
+## 8. Capability / Proto layout (Ghidra 12.2 raw slice, `decomp_caps2.txt`)
+
+- `0x241288C(L)`: walks `L->ci` (`lua_State+0x30`) down to `L->base_ci`
+  (`+0x50`), finds the active L-closure, and returns
+  `Proto + 0x28` capabilities pointer; if null returns the fallback slot
+  `0x67A11B8` (BSS), whose first qword is the capability mask.
+- `0x2412830(proto, mask)`: `proto+0x28 = mask` recursively; child Proto*
+  array at `proto+0x90`, child count s32 at `proto+0x9C`.
+- `0x24128E4(userdata, proto)`: `userdata+0x40 & *(proto_caps ?: 0x67A11B8)`.
+- `0x2412918`: copies capability mask (`userdata+0x40`), `+0x48` context, and
+  `+0x50` refcounted context pointer; increments refcount at `*(ptr+0x10)`.
+- `0x2412A10`: builds capability context from mask/userdata.
+- `0x24140D8`: `facet = *(*(userdata+0x18)+0x28)`; `0x23CF1A4` hard-asserts
+  `*(u32*)(facet+0x1540) < 3` ("Invalid Facet Access").
+- `apply_loaded_closure_caps(cl)` walks the loaded Proto tree and writes the
+  persistent all-ones mask pointer at `Proto+0x28` for the root and all
+  descendants; called for every successful Roblox load (main script and
+  UNC loadstring/loadfile).
+
+## 9. `lua_pcall` / `luaB_pcall` confirmation (`decomp_pc.txt`)
+
+- Roblox `lua_pcall = 0x18B2770`: reads `ci = L->ci`, `ci->func` closure TValue
+  at `ci+0x10`; writes `ci+0x20 = errfunc`; sets `ci+0x2C |= 2`; calls
+  `luaD_pcall(0x18BF608)`. On status 0 it checks `L->status` (after pcall)
+  in `{1,6,0x7f}` (yield) and returns `-1` without continuation; otherwise it
+  clears bit 2 and always calls `closure->c.cont`.
+- Roblox `luaB_pcall = 0x18B59B4`: reads `lua_gettop(L)-1` as nargs and calls
+  Roblox `lua_pcall`; therefore the cached pcall call must be
+  `stack = [pcall_fn, loaded_closure]`, `nargs = 1`. Confirmed in current
+  pipeline.
+
+## 10. `task.defer` / `task.delay` facet requirements (`decomp_df.txt`)
+
+- `task.defer = 0x23F51C4`, `task.delay = 0x23F5690`.
+- Both read `L->userdata`, `holder = *(userdata+0x18)`, and
+  `facet = *(holder+0x28)`, then call `0x23CF1A4(facet)` which asserts
+  `*(u32*)(facet+0x1540) < 3`.
+- Child synthetic threads must inherit the parent's facet holder (`userdata+0x18`)
+  plus security contexts (`+0x48/+0x50`) and max capabilities (`+0x40`);
+  `repair_child_extraspace` performs that copy, and execution prefers
+  `task.defer` whenever the probed facet is valid so `task.wait`,
+  `task.delay`, `task.spawn`, `ChildAdded:Connect`, and `WaitForChild`
+  all resume on Roblox's own scheduler.
+
+## 11. Stack/frame + output hook (nthv20)
+
+- `exec_run_step` now calls `normalize_executor_frame(L, placeholder)` which
+  pins `ci=base_ci`, restores `base_ci->func` to a valid cached C-closure TValue,
+  sets `base=base_ci->base`, `top=base`, grows the stack with
+  `lua_checkstack(128)`, and sets `base_ci->top = L->base + 128` clamped to
+  `stack_last`.
+- `execute_script` runs `exec_run_step` inside `luaD_rawrunprotected` using the
+  private vendored `errorjmp`, then always runs
+  `cleanup_executor_frame(L, placeholder)` which pins `ci`, restores base,
+  clamps top, restores headroom, resets non-OK status, and settles `top=0`.
+- Output hook: globals `print`, `warn`, and `pcall` are wrapped with executor C
+  closures while preserving the original Roblox functions as upvalues. Print/warn
+  format arguments into `exec_log` (UI Debug Log ring) and forward to Roblox's
+  original print/warn; the pcall wrapper forwards to the cached original pcall
+  and logs any `false, err` result to the Debug Log. `messagebox` remains the
+  original UIKit alert implementation.
+
+## 12. UNC hardening (nthv20)
+
+- `loadfile`/`loadstring` apply `apply_loaded_closure_caps` and register the
+  returned L-closure in `executor_lclosures` so Roblox capability checks and
+  `isexecutorclosure` both see it.
+- `newcclosure` now wraps via `pushcclosure` (Roblox C closure registered in
+  `cclosure_map`); its handler and C-target `hookfunction` trampolines invoke
+  Lua replacements through the cached original Roblox pcall anchored at
+  `__nth_orig_pcall`, so the hook body executes in Roblox's native VM. C hooks
+  are invoked directly.
+- `hookfunction`: L-closure target is mutated in place (proto/env/uprefs swapped,
+  upref copy bounded by the target's allocated slot count) and returns an
+  independent clone of the original; C-closure target is cloned with
+  `luaF_newCclosure` (fields/upvals/`cclosure_map` preserved) and its `c.f` is
+  replaced by `unc_hook_trampoline`, with a `Closure* -> hook TValue` map and
+  proxy-global anchor keeping the hook GC-rooted.
+- `getthreadidentity`/`getidentity`/`GetIdentity` return the level stored by
+  `setthreadidentity` (default 8); `setthreadidentity` writes the thread caps
+  mask (all-ones for level >= 2, zero below) via `set_thread_identity`.
+- `request` returns `StatusCode`, `ResponseCode`, `Body`, `StatusMessage`,
+  `Success`, and a `Headers` table exposing exact and lower-cased header names;
+  clipboard and messagebox marshal UIKit access to the main thread and handle
+  root-view-controller presentation.

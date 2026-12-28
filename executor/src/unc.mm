@@ -3,12 +3,17 @@
 #include <CommonCrypto/CommonCrypto.h>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
 
 #include "lua.h"
 #include "lualib.h"
 #include "lapi.h"
 #include "lstate.h"
 #include "lobject.h"
+#include "lfunc.h"
 #include "lgc.h"
 #include "3rdparty/httplib.h"
 
@@ -17,6 +22,8 @@
 #include "debuglog.h"
 
 // compile_script is declared in exploit.h (included above)
+
+static int unc_invoke_callable(lua_State *L, int nargs, const TValue *fn_tv, int fn_idx);
 
 // ------------------------------------------------------------------ workspace / filesystem
 
@@ -123,6 +130,14 @@ static int unc_loadfile(lua_State *L) {
     std::string bc = compile_script(src);
     if (rbx_load(L, "=loadfile", bc) != 0) {
         lua_pushnil(L); lua_pushvalue(L, -2); return 2;
+    }
+    const TValue *loaded = luaA_toobject(L, -1);
+    if (loaded && ttisfunction(loaded)) {
+        Closure *cl = clvalue(loaded);
+        if (cl && !cl->isC) {
+            executor_lclosures.insert(cl);
+            apply_loaded_closure_caps(cl);
+        }
     }
     return 1;
 }
@@ -245,22 +260,43 @@ static int unc_checkcaller(lua_State *L) {
 
 static int unc_newcclosure_handler(lua_State *L) {
     int nargs = lua_gettop(L);
-    lua_pushvalue(L, lua_upvalueindex(1));
-    lua_insert(L, 1);
-    lua_call(L, nargs, LUA_MULTRET);
-    return lua_gettop(L);
+    return unc_invoke_callable(L, nargs, nullptr, lua_upvalueindex(1));
 }
 
 static int unc_newcclosure(lua_State *L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     lua_pushvalue(L, 1);
-    lua_pushcclosurek(L, unc_newcclosure_handler, "newcclosure", 1, nullptr);
+    pushcclosure(L, unc_newcclosure_handler, "newcclosure", 1);
     return 1;
 }
 
 static int unc_clonefunction(lua_State *L) {
-    luaL_error(L, "clonefunction is unavailable in this build");
-    return 0;
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    const TValue *tv = luaA_toobject(L, 1);
+    Closure *cl = tv ? clvalue(tv) : nullptr;
+    if (!cl) { lua_pushnil(L); return 1; }
+    if (!cl->isC) {
+        // Shares the Proto and copies upvalue TValues (same as Roblox's
+        // lua_clonefunction lapi).
+        lua_clonefunction(L, 1);
+        return 1;
+    }
+    // C closure: clone the Roblox closure object itself (function pointer,
+    // continuation, debug name and upvalues) into an executor C closure.
+    Closure *nc = luaF_newCclosure(L, cl->nupvalues, cl->env);
+    nc->c.f = cl->c.f;
+    nc->c.cont = cl->c.cont;
+    nc->c.debugname = cl->c.debugname;
+    nc->stacksize = cl->stacksize;
+    for (int i = 0; i < cl->nupvalues; i++)
+        nc->c.upvals[i] = cl->c.upvals[i];
+    TValue out;
+    setclvalue(L, &out, nc);
+    luaA_pushobject(L, &out);
+    auto mapped = cclosure_map.find(cl);
+    if (mapped != cclosure_map.end())
+        cclosure_map[nc] = mapped->second;
+    return 1;
 }
 
 // ------------------------------------------------------------------ misc / env
@@ -285,16 +321,23 @@ static int unc_compareinstances(lua_State *L) {
     return 1;
 }
 
+static std::unordered_map<lua_State *, int> g_identity_levels;
+
 static int unc_setthreadidentity(lua_State *L) {
-    luaL_error(L, "thread identity access is unavailable in this build");
+    int level = (int)luaL_optinteger(L, 1, 8);
+    g_identity_levels[L] = level;
+    uint64_t caps = level >= 2 ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+    set_thread_identity(L, caps);
     return 0;
 }
 
-// The executor thread runs with kMaxCapabilities, which corresponds to the
-// maximum Roblox identity level. The exact identity field offset for this
-// build has not been reversed, so the getters report the effective level.
+// The executor thread runs with kMaxCapabilities, corresponding to the
+// maximum Roblox identity level unless a script has called
+// setthreadidentity(). Track the requested level per thread so the getters
+// round-trip consistently.
 static int unc_getthreadidentity(lua_State *L) {
-    lua_pushinteger(L, 8);
+    auto it = g_identity_levels.find(L);
+    lua_pushinteger(L, it != g_identity_levels.end() ? it->second : 8);
     return 1;
 }
 
@@ -308,8 +351,13 @@ static int unc_identifyexecutor(lua_State *L) {
 }
 
 static int unc_setclipboard(lua_State *L) {
-    const char *s = luaL_checkstring(L, 1);
-    dispatch_async(dispatch_get_main_queue(), ^{ [UIPasteboard generalPasteboard].string = [NSString stringWithUTF8String:s]; });
+    size_t n = 0;
+    const char *s = luaL_checklstring(L, 1, &n);
+    NSString *str = [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding];
+    if (!str) str = @"";
+    void (^setClip)(void) = ^{ [UIPasteboard generalPasteboard].string = str; };
+    if ([NSThread isMainThread]) setClip();
+    else dispatch_sync(dispatch_get_main_queue(), setClip);
     return 0;
 }
 
@@ -320,14 +368,21 @@ static int unc_getclipboard(lua_State *L) {
 }
 
 static int unc_messagebox(lua_State *L) {
-    const char *msg = luaL_checkstring(L, 1);
-    NSString *m = [NSString stringWithUTF8String:msg];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    size_t n = 0;
+    const char *msg = luaL_checklstring(L, 1, &n);
+    NSString *m = [[NSString alloc] initWithBytes:msg length:n encoding:NSUTF8StringEncoding];
+    if (!m) m = @"";
+    void (^showBox)(void) = ^{
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"executor" message:m preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        UIViewController *root = [UIApplication sharedApplication].keyWindow.rootViewController;
-        [root presentViewController:a animated:YES completion:nil];
-    });
+        UIWindow *key = [UIApplication sharedApplication].keyWindow;
+        if (!key) key = [UIApplication sharedApplication].windows.firstObject;
+        UIViewController *root = key.rootViewController;
+        while (root.presentedViewController) root = root.presentedViewController;
+        if (root) [root presentViewController:a animated:YES completion:nil];
+    };
+    if ([NSThread isMainThread]) showBox();
+    else dispatch_async(dispatch_get_main_queue(), showBox);
     return 0;
 }
 
@@ -339,6 +394,14 @@ static int unc_loadstring(lua_State *L) {
         lua_pushnil(L);
         lua_pushvalue(L, -2);
         return 2;
+    }
+    const TValue *loaded = luaA_toobject(L, -1);
+    if (loaded && ttisfunction(loaded)) {
+        Closure *cl = clvalue(loaded);
+        if (cl && !cl->isC) {
+            executor_lclosures.insert(cl);
+            apply_loaded_closure_caps(cl);
+        }
     }
     return 1;
 }
@@ -426,12 +489,32 @@ static int unc_request(lua_State *L) {
     lua_newtable(L);
     if (res) {
         lua_pushinteger(L, res->status);           lua_setfield(L, -2, "StatusCode");
+        lua_pushinteger(L, res->status);           lua_setfield(L, -2, "ResponseCode");
         lua_pushlstring(L, res->body.data(), res->body.size()); lua_setfield(L, -2, "Body");
+        lua_pushlstring(L, res->reason.data(), res->reason.size()); lua_setfield(L, -2, "StatusMessage");
         lua_pushboolean(L, res->status >= 200 && res->status < 300); lua_setfield(L, -2, "Success");
+        // Response headers table: expose both exact and lower-cased keys so
+        // scripts doing res.Headers["content-type"] or ["Content-Type"] work.
+        lua_newtable(L);
+        for (const auto &kv : res->headers) {
+            lua_pushlstring(L, kv.second.data(), kv.second.size());
+            lua_setfield(L, -2, kv.first.c_str());
+            std::string lower = kv.first;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+            if (lower != kv.first) {
+                lua_pushlstring(L, kv.second.data(), kv.second.size());
+                lua_setfield(L, -2, lower.c_str());
+            }
+        }
+        lua_setfield(L, -2, "Headers");
     } else {
         lua_pushinteger(L, 0);    lua_setfield(L, -2, "StatusCode");
+        lua_pushinteger(L, 0);    lua_setfield(L, -2, "ResponseCode");
         lua_pushstring(L, "");    lua_setfield(L, -2, "Body");
+        lua_pushstring(L, "");    lua_setfield(L, -2, "StatusMessage");
         lua_pushboolean(L, false); lua_setfield(L, -2, "Success");
+        lua_newtable(L);          lua_setfield(L, -2, "Headers");
         lua_pushstring(L, requestError.empty() ? "request failed" : requestError.c_str());
         lua_setfield(L, -2, "Error");
     }
@@ -499,9 +582,150 @@ static int unc_httpget(lua_State *L) {
 
 // ------------------------------------------------------------------ debug.*
 
+// ------------------------------------------------------------------ hookfunction
+
+static std::unordered_map<Closure *, TValue> g_hook_targets;
+static int g_hook_anchor_counter = 0;
+
+// Keep the replacement hook function strongly referenced by the Roblox GC.
+// Executor-side C closures/maps live outside Roblox's GC heap.
+static void anchor_hook_value(lua_State *L, const TValue *tv) {
+    if (!tv) return;
+    char key[64];
+    snprintf(key, sizeof(key), "__nth_hook_%d", ++g_hook_anchor_counter);
+    luaA_pushobject(L, tv);
+    lua_setfield(L, LUA_GLOBALSINDEX, key);
+}
+
+// Invoke a callable with the given arguments (already on the stack at
+// 1..nargs) and return the number of results left on top of the stack.
+//
+// Lua closures execute through the cached original Roblox pcall so their
+// bytecode runs in Roblox's native VM (the vendored VM interpreter expects
+// stock opcode numbering while loaded chunks use Roblox's internal encoding).
+// C closures are called directly via the vendored dispatcher.
+static int unc_invoke_callable(lua_State *L, int nargs, const TValue *fn_tv, int fn_idx) {
+    const TValue *tv = fn_tv ? fn_tv : luaA_toobject(L, fn_idx);
+    bool is_lua = tv && ttisfunction(tv) && clvalue(tv) && !clvalue(tv)->isC;
+    if (is_lua) {
+        lua_getfield(L, LUA_GLOBALSINDEX, "__nth_orig_pcall");
+        if (lua_isfunction(L, -1)) {
+            if (fn_tv)
+                luaA_pushobject(L, fn_tv);
+            else
+                lua_pushvalue(L, fn_idx);
+            for (int i = 1; i <= nargs; i++)
+                lua_pushvalue(L, i);
+            lua_call(L, nargs + 1, LUA_MULTRET);
+            int nres = lua_gettop(L) - nargs;
+            if (nres >= 1 && lua_type(L, nargs + 1) == LUA_TBOOLEAN &&
+                !lua_toboolean(L, nargs + 1)) {
+                if (nres < 2)
+                    lua_pushstring(L, "hook error");
+                lua_error(L);
+            }
+            int r = nres > 1 ? nres - 1 : 0;
+            for (int i = 0; i < r; i++)
+                lua_pushvalue(L, nargs + 2 + i);
+            return r;
+        }
+        lua_pop(L, 1); // fall back to direct call
+    }
+    if (fn_tv)
+        luaA_pushobject(L, fn_tv);
+    else
+        lua_pushvalue(L, fn_idx);
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+// Invoked when a hooked C closure is called. Forwards all arguments to the
+// replacement function stored in g_hook_targets.
+static int unc_hook_trampoline(lua_State *L) {
+    int nargs = lua_gettop(L);
+    Closure *self = curr_func(L);
+    auto it = g_hook_targets.find(self);
+    if (it == g_hook_targets.end()) {
+        lua_pushnil(L);
+        return 1;
+    }
+    return unc_invoke_callable(L, nargs, &it->second, 0);
+}
+
+static Closure *clone_c_closure_to_stack(lua_State *L, Closure *cl) {
+    Closure *nc = luaF_newCclosure(L, cl->nupvalues, cl->env);
+    nc->c.f = cl->c.f;
+    nc->c.cont = cl->c.cont;
+    nc->c.debugname = cl->c.debugname;
+    nc->stacksize = cl->stacksize;
+    for (int i = 0; i < cl->nupvalues; i++)
+        nc->c.upvals[i] = cl->c.upvals[i];
+    auto mapped = cclosure_map.find(cl);
+    if (mapped != cclosure_map.end())
+        cclosure_map[nc] = mapped->second;
+    TValue out;
+    setclvalue(L, &out, nc);
+    luaA_pushobject(L, &out);
+    return nc;
+}
+
 static int unc_hookfunction(lua_State *L) {
-    luaL_error(L, "hookfunction is unavailable in this build");
-    return 0;
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    const TValue *otv = luaA_toobject(L, 1);
+    const TValue *htv = luaA_toobject(L, 2);
+    Closure *orig = otv ? clvalue(otv) : nullptr;
+    Closure *hook = htv ? clvalue(htv) : nullptr;
+    if (!orig || !hook) {
+        lua_pushvalue(L, 1);
+        return 1;
+    }
+
+    if (!orig->isC) {
+        // Save an independent clone of the original Lua function as the
+        // returned "old" function.
+        lua_clonefunction(L, 1);
+
+        if (hook->isC) {
+            // C replacement for a Lua target: turn the target closure into a
+            // C trampoline that forwards to the hook.
+            g_hook_targets[orig] = *htv;
+            anchor_hook_value(L, htv);
+            orig->isC = 1;
+            orig->nupvalues = 0;
+            orig->stacksize = LUA_MINSTACK;
+            orig->c.debugname = nullptr;
+            orig->c.cont = nullptr;
+            orig->c.f = unc_hook_trampoline;
+            return 1;
+        }
+
+        // Lua -> Lua hook: redirect the closure in place by swapping its
+        // Proto/env/upvalues. Calls execute natively in Roblox's VM and keep
+        // yieldability, and the returned clone still points at the old Proto.
+        // Closure uprefs are allocated for the target's original nupvalues, so
+        // never copy beyond that slot count.
+        int copy_nup = (int)orig->nupvalues;
+        if ((int)hook->nupvalues < copy_nup)
+            copy_nup = (int)hook->nupvalues;
+        orig->l.p = hook->l.p;
+        orig->env = hook->env;
+        orig->stacksize = hook->stacksize;
+        orig->nupvalues = (uint8_t)copy_nup;
+        for (int i = 0; i < copy_nup; i++)
+            orig->l.uprefs[i] = hook->l.uprefs[i];
+        return 1;
+    }
+
+    // C target: return a cloned copy of the original C closure, then replace
+    // the target's function pointer with our forwarding trampoline.
+    clone_c_closure_to_stack(L, orig);
+    g_hook_targets[orig] = *htv;
+    anchor_hook_value(L, htv);
+    orig->c.f = unc_hook_trampoline;
+    orig->c.cont = nullptr;
+    return 1;
 }
 
 // ------------------------------------------------------------------ registration

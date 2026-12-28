@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 
 namespace rbx {
     // RobloxLib 2.750.2046 vmaddrs (imagebase 0). See ../ABI_2750.md
@@ -18,16 +19,34 @@ namespace rbx {
     constexpr uintptr_t kLuaCreatetable  = 0x18B1B1C; // void (L, narr, nrec) -> luaH_new
     constexpr uintptr_t kLuaSetmetatable = 0x18B2498; // int  (L, objindex)
 
-    // Bytecode signature gate: public_load -> 0x18D3490 -> 0x24A9AC4 verifies
-    // end-relative XOR trailer magic. __TEXT is NEVER patched. The reader
-    // (0x18D2A34) only uses ctx.size for the validator; parsing is driven by
-    // the offset cursor. Blobs < 0x118 take the small-blob exemption (exact
-    // len, flag868 bit0 clear). Blobs >= 0x118 get a forged 0x48-byte trailer
-    // on a private copy (chk_-0x18 status 1 + trailer hash 0x74171870) with
-    // flag808 forced 0 and the verify-status threshold forced high.
+    // Bytecode signature gate: public_load -> 0x18D3490 -> 0x24A9AC4 maps
+    // blob-method 0x24A9D7C codes 0,1,2 -> FAIL and 3..10 -> PASS.
+    // Exact-length invariant: ALWAYS pass the compiled bytecode itself with
+    // claimed_len == real_len == wire_len and NO appended trailer/padding.
+    // blobs < 0x118 return gate code 1 (FAIL) when flag868 bit0 is clear, so
+    // compile_script pads the SOURCE and recompiles until bytecode >= 0x118.
+    // We clear flag868 bit0, force flag808=0, force sigverifymax=INT_MAX and
+    // preserve the signature-verify bypass; verify_blob's negative status on
+    // ordinary bytecode tail maps to gate code 3 (PASS). __TEXT is never patched.
     constexpr uintptr_t kSigFlag868 = 0x64FB868; // __DATA FFvar mode selector
     constexpr uintptr_t kSigFlag808 = 0x64FB808; // __DATA FFvar auth-check mode
     constexpr uintptr_t kSigVerifyMax = 0x64FB7F0; // __DATA s32 max verify status (cmp w0,[x]; b.le)
+    constexpr size_t kSigMinBypassSize = 0x118;    // blob-method small-blob threshold
+    constexpr size_t kSigHashThreshold = 0x218;    // legacy: clamp(flag7c0=0x200,0x100,0x400)+0x18
+
+    // Capability/identity context for Roblox's Proto/thread security checks.
+    // 0x241288C(L) reads the active L-closure's Roblox-native Proto+0x28 and,
+    // when null, falls back to this __DATA/BSS slot, then treats the first
+    // qword there as a capability mask (0x24128E4 / 0x2412A10). A zero slot
+    // masks every thread capability down to zero, causing Instance.new to
+    // report missing CreateInstances and GetService("Players") to fail. It is
+    // writable data (never __TEXT) and is initialized all-ones during bootstrap;
+    // loaded executor Proto trees also get their caps ptr redirected to the
+    // process-resident g_all_caps_mask via apply_loaded_closure_caps().
+    constexpr uintptr_t kCapsFallback = 0x67A11B8; // BSS caps-mask fallback slot
+    constexpr uintptr_t kProtoCapsPtr = 0x28;      // Roblox-native Proto capability pointer
+    constexpr uintptr_t kProtoChildren = 0x90;     // Roblox-native Proto child array
+    constexpr uintptr_t kProtoSizeP = 0x9C;        // Roblox-native Proto child count (s32)
 
     // userthread cb is NOT a fixed addr — read from global_State+0x668 at runtime
     // (global = *(void**)(L + 0x18))
@@ -49,7 +68,11 @@ namespace rbx {
     constexpr uintptr_t kLStackLast  = 0x28;
     constexpr uintptr_t kLEndCi      = 0x48;
 
-    // extraspace (capabilities) — TODO for this build
-    constexpr uintptr_t kCapabilities  = 0x40;
+    // extraspace (176-byte userdata) — confirmed via 0x241288C/0x2412918
+    constexpr uintptr_t kCapabilities  = 0x40; // thread cap mask (masked by caps ptr)
+    constexpr uintptr_t kFacetHolder   = 0x18; // facet holder (task.defer asserts on its +0x28)
+    constexpr uintptr_t kSecurityA     = 0x48; // context/security field A
+    constexpr uintptr_t kSecurityB     = 0x50; // refcounted context/security ptr B
+    constexpr uintptr_t kSecurityRefc  = 0x10; // refcount offset inside *kSecurityB
     constexpr uintptr_t kAuroraFlag    = 0xA1;
 }
