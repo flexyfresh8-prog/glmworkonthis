@@ -20,16 +20,16 @@ namespace rbx {
     constexpr uintptr_t kLuaSetmetatable = 0x18B2498; // int  (L, objindex)
 
     // Bytecode signature gate: public_load -> 0x18D3490 -> 0x24A9AC4 maps
-    // blob-method 0x24A9D7C codes 0,1,2 -> FAIL and 3..10 -> PASS.
+    // blob-method 0x24A9D7C codes 0/1/2/11 -> PASS and codes 3..10 -> FAIL.
     // Exact-length first: compiled bytecode itself with claimed_len ==
-    // real_len == wire_len and NO appended trailer/padding. On status=1
+    // real_len == wire_len and NO appended trailer/padding. Blobs < 0x118
+    // early-return code 1 before verify_blob and PASS immediately when
+    // flag868 bit0 is clear. Larger blobs get a negative verify_blob status
+    // (gate code 3 FAIL) without a footer; if public_load returns status=1
     // ("bytecode corrupted") rbx_load retries with the forged 0x48-byte
-    // signature trailer appended (threshold-dependent, retry-only).
-    // blobs < 0x118 return gate code 1 (FAIL) when flag868 bit0 is clear, so
-    // compile_script pads the SOURCE and recompiles until bytecode >= 0x118.
-    // We clear flag868 bit0, force flag808=0, force sigverifymax=INT_MAX and
-    // preserve the signature-verify bypass; verify_blob's negative status on
-    // ordinary bytecode tail maps to gate code 3 (PASS). __TEXT is never patched.
+    // signature trailer appended (status 0 -> code 0 PASS).
+    // We clear flag868 bit0, force flag808=0 and sigverifymax=INT_MAX as
+    // defensive guards; __TEXT is never patched.
     constexpr uintptr_t kSigFlag868 = 0x64FB868; // __DATA FFvar mode selector
     constexpr uintptr_t kSigFlag808 = 0x64FB808; // __DATA FFvar auth-check mode
     constexpr uintptr_t kSigVerifyMax = 0x64FB7F0; // __DATA s32 max verify status (cmp w0,[x]; b.le)

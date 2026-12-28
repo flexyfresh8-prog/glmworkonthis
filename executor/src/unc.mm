@@ -5,8 +5,11 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <utility>
 #include <cctype>
 #include <cstdio>
+#include <strings.h>
+#include <dispatch/dispatch.h>
 
 #include "lua.h"
 #include "lualib.h"
@@ -136,7 +139,6 @@ static int unc_loadfile(lua_State *L) {
         Closure *cl = clvalue(loaded);
         if (cl && !cl->isC) {
             executor_lclosures.insert(cl);
-            apply_loaded_closure_caps(cl);
         }
     }
     return 1;
@@ -400,29 +402,135 @@ static int unc_loadstring(lua_State *L) {
         Closure *cl = clvalue(loaded);
         if (cl && !cl->isC) {
             executor_lclosures.insert(cl);
-            apply_loaded_closure_caps(cl);
         }
     }
     return 1;
 }
 
-static bool unc_split_url(const std::string &url, std::string &base, std::string &path) {
-    size_t scheme = url.find("://");
-    if (scheme == std::string::npos) return false;
-    size_t hostStart = scheme + 3;
-    size_t pathStart = url.find_first_of("/?#", hostStart);
-    base = pathStart == std::string::npos ? url : url.substr(0, pathStart);
-    if (pathStart == std::string::npos) {
-        path = "/";
-    } else if (url[pathStart] == '?') {
-        path = "/" + url.substr(pathStart);
-    } else if (url[pathStart] == '#') {
-        path = "/";
-    } else {
-        size_t fragment = url.find('#', pathStart);
-        path = url.substr(pathStart, fragment == std::string::npos ? fragment : fragment - pathStart);
+struct HttpResult {
+    bool gotResponse = false;
+    int status = 0;
+    std::string body;
+    std::string reason;
+    std::string error;
+    std::vector<std::pair<std::string, std::string>> headers;
+};
+
+static bool unc_url_has_supported_scheme(const std::string &url, std::string &err) {
+    size_t schemePos = url.find("://");
+    if (schemePos == std::string::npos) {
+        err = "missing scheme";
+        return false;
     }
-    return !base.empty();
+    std::string scheme = url.substr(0, schemePos);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    if (scheme != "http" && scheme != "https") {
+        err = "unsupported URL scheme or host";
+        return false;
+    }
+    if (schemePos + 3 >= url.size() || url[schemePos + 3] == '/' || url[schemePos + 3] == '?') {
+        err = "unsupported URL scheme or host";
+        return false;
+    }
+    return true;
+}
+
+// Synchronous HTTP(S) via NSURLSession (iOS native TLS). The completion
+// handler runs on a private operation queue, never the main thread, so
+// waiting on the semaphore cannot deadlock even when called from the main
+// dispatcher (where execute_script runs).
+static HttpResult unc_http_perform(const std::string &method,
+                                   const std::string &url,
+                                   const std::vector<std::pair<std::string, std::string>> &headers,
+                                   const std::string &body,
+                                   const std::string &contentType) {
+    HttpResult out;
+    @autoreleasepool {
+        NSString *urlString = [NSString stringWithUTF8String:url.c_str()];
+        NSURL *nsurl = urlString ? [NSURL URLWithString:urlString] : nil;
+        NSString *scheme = [[nsurl scheme] lowercaseString];
+        if (!nsurl || !nsurl.host || !scheme) {
+            out.error = "invalid URL";
+        } else if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) {
+            out.error = "unsupported URL scheme or host";
+        } else {
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsurl
+                cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                timeoutInterval:15.0];
+            NSString *methodString = [NSString stringWithUTF8String:method.c_str()];
+            req.HTTPMethod = methodString ?: @"GET";
+
+            bool hasContentType = false;
+            for (const auto &kv : headers) {
+                NSString *k = [NSString stringWithUTF8String:kv.first.c_str()];
+                NSString *v = [NSString stringWithUTF8String:kv.second.c_str()];
+                if (!k || !v) continue;
+                if ([k caseInsensitiveCompare:@"Content-Type"] == NSOrderedSame)
+                    hasContentType = true;
+                [req setValue:v forHTTPHeaderField:k];
+            }
+            if (!hasContentType && !contentType.empty()) {
+                NSString *ct = [NSString stringWithUTF8String:contentType.c_str()];
+                if (ct) [req setValue:ct forHTTPHeaderField:@"Content-Type"];
+            }
+            if (!body.empty() && strcasecmp(method.c_str(), "GET") != 0 &&
+                strcasecmp(method.c_str(), "HEAD") != 0) {
+                req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
+            }
+
+            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            cfg.timeoutIntervalForRequest = 15.0;
+            cfg.timeoutIntervalForResource = 20.0;
+            NSOperationQueue *queue = [[NSOperationQueue alloc] init];
+            queue.maxConcurrentOperationCount = 1;
+            NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg
+                                                                  delegate:nil
+                                                             delegateQueue:queue];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSData *respData = nil;
+            __block NSURLResponse *resp = nil;
+            __block NSError *err = nil;
+            NSURLSessionDataTask *task = [session dataTaskWithRequest:req
+                completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                    respData = data;
+                    resp = response;
+                    err = error;
+                    dispatch_semaphore_signal(sem);
+                }];
+            [task resume];
+            long waitRc = dispatch_semaphore_wait(sem,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
+            [session finishTasksAndInvalidate];
+
+            if (waitRc != 0) {
+                out.error = "request timed out";
+            } else if (err) {
+                NSString *desc = [err localizedDescription];
+                out.error = (desc && desc.UTF8String) ? desc.UTF8String : "request failed";
+            } else if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+                out.gotResponse = true;
+                out.status = (int)[http statusCode];
+                NSString *reason = [NSHTTPURLResponse localizedStringForStatusCode:http.statusCode];
+                out.reason = (reason && reason.UTF8String) ? reason.UTF8String : "";
+                if (respData && respData.length > 0)
+                    out.body.assign((const char *)respData.bytes, respData.length);
+                NSDictionary *hdr = [http allHeaderFields];
+                for (id key in hdr) {
+                    id val = hdr[key];
+                    NSString *ks = [key isKindOfClass:[NSString class]] ? (NSString *)key : [key description];
+                    NSString *vs = [val isKindOfClass:[NSString class]] ? (NSString *)val : [val description];
+                    if (ks && vs)
+                        out.headers.emplace_back(ks.UTF8String ? ks.UTF8String : "",
+                                                 vs.UTF8String ? vs.UTF8String : "");
+                }
+            } else {
+                out.error = "request failed";
+            }
+        }
+    }
+    return out;
 }
 
 static int unc_request(lua_State *L) {
@@ -432,14 +540,14 @@ static int unc_request(lua_State *L) {
     lua_getfield(L, 1, "Method");
     std::string method = luaL_optstring(L, -1, "GET"); lua_pop(L, 1);
 
-    httplib::Headers headers;
+    std::vector<std::pair<std::string, std::string>> headers;
     lua_getfield(L, 1, "Headers");
     if (lua_istable(L, -1)) {
         lua_pushnil(L);
         while (lua_next(L, -2) != 0) {
             const char *key = lua_tostring(L, -2);
             const char *value = lua_tostring(L, -1);
-            if (key && value) headers.emplace(key, value);
+            if (key && value) headers.emplace_back(key, value);
             lua_pop(L, 1);
         }
     }
@@ -455,48 +563,30 @@ static int unc_request(lua_State *L) {
     std::string contentType = luaL_optstring(L, -1, "application/octet-stream");
     lua_pop(L, 1);
 
-    std::string base, path;
-    httplib::Result res;
+    HttpResult res;
     std::string requestError;
-    if (!unc_split_url(url, base, path)) {
-        requestError = "invalid URL";
+    if (strcasecmp(method.c_str(), "GET") != 0 &&
+        strcasecmp(method.c_str(), "HEAD") != 0 &&
+        strcasecmp(method.c_str(), "POST") != 0 &&
+        strcasecmp(method.c_str(), "PUT") != 0 &&
+        strcasecmp(method.c_str(), "PATCH") != 0 &&
+        strcasecmp(method.c_str(), "DELETE") != 0) {
+        requestError = "unsupported HTTP method";
     } else {
-        httplib::Client cli(base.c_str());
-        if (!cli.is_valid()) {
-            requestError = "unsupported URL scheme or host";
-        } else {
-            cli.set_follow_location(true);
-            cli.set_connection_timeout(5);
-            cli.set_read_timeout(15);
-            cli.set_write_timeout(15);
-            if (strcasecmp(method.c_str(), "GET") == 0)
-                res = cli.Get(path.c_str(), headers);
-            else if (strcasecmp(method.c_str(), "HEAD") == 0)
-                res = cli.Head(path.c_str(), headers);
-            else if (strcasecmp(method.c_str(), "POST") == 0)
-                res = cli.Post(path.c_str(), headers, body, contentType);
-            else if (strcasecmp(method.c_str(), "PUT") == 0)
-                res = cli.Put(path.c_str(), headers, body, contentType);
-            else if (strcasecmp(method.c_str(), "PATCH") == 0)
-                res = cli.Patch(path.c_str(), headers, body, contentType);
-            else if (strcasecmp(method.c_str(), "DELETE") == 0)
-                res = cli.Delete(path.c_str(), headers, body, contentType);
-            else
-                requestError = "unsupported HTTP method";
-            if (requestError.empty() && !res) requestError = "request failed";
-        }
+        res = unc_http_perform(method, url, headers, body, contentType);
+        if (!res.gotResponse)
+            requestError = res.error.empty() ? "request failed" : res.error;
     }
+
     lua_newtable(L);
-    if (res) {
-        lua_pushinteger(L, res->status);           lua_setfield(L, -2, "StatusCode");
-        lua_pushinteger(L, res->status);           lua_setfield(L, -2, "ResponseCode");
-        lua_pushlstring(L, res->body.data(), res->body.size()); lua_setfield(L, -2, "Body");
-        lua_pushlstring(L, res->reason.data(), res->reason.size()); lua_setfield(L, -2, "StatusMessage");
-        lua_pushboolean(L, res->status >= 200 && res->status < 300); lua_setfield(L, -2, "Success");
-        // Response headers table: expose both exact and lower-cased keys so
-        // scripts doing res.Headers["content-type"] or ["Content-Type"] work.
+    if (res.gotResponse) {
+        lua_pushinteger(L, res.status);           lua_setfield(L, -2, "StatusCode");
+        lua_pushinteger(L, res.status);           lua_setfield(L, -2, "ResponseCode");
+        lua_pushlstring(L, res.body.data(), res.body.size()); lua_setfield(L, -2, "Body");
+        lua_pushlstring(L, res.reason.data(), res.reason.size()); lua_setfield(L, -2, "StatusMessage");
+        lua_pushboolean(L, res.status >= 200 && res.status < 300); lua_setfield(L, -2, "Success");
         lua_newtable(L);
-        for (const auto &kv : res->headers) {
+        for (const auto &kv : res.headers) {
             lua_pushlstring(L, kv.second.data(), kv.second.size());
             lua_setfield(L, -2, kv.first.c_str());
             std::string lower = kv.first;
@@ -526,57 +616,40 @@ static int unc_httppost(lua_State *L) {
     size_t bodySize = 0;
     const char *bodyData = luaL_optlstring(L, 2, "", &bodySize);
     std::string contentType = luaL_optstring(L, 3, "application/octet-stream");
-    std::string base, path;
-    if (!unc_split_url(url, base, path)) {
+    std::string err;
+    if (!unc_url_has_supported_scheme(url, err)) {
         lua_pushnil(L);
-        lua_pushstring(L, "HttpPost: URL must include a scheme");
+        lua_pushstring(L, err == "missing scheme" ? "HttpPost: URL must include a scheme"
+                                                  : "HttpPost: unsupported URL scheme or host");
         return 2;
     }
-    httplib::Client cli(base.c_str());
-    if (!cli.is_valid()) {
-        lua_pushnil(L);
-        lua_pushstring(L, "HttpPost: unsupported URL scheme or host");
-        return 2;
-    }
-    cli.set_follow_location(true);
-    cli.set_connection_timeout(5);
-    cli.set_read_timeout(15);
-    cli.set_write_timeout(15);
-    httplib::Result res = cli.Post(path.c_str(), bodyData, bodySize, contentType);
-    if (!res) {
+    std::string body(bodyData, bodySize);
+    HttpResult res = unc_http_perform("POST", url, {}, body, contentType);
+    if (!res.gotResponse) {
         lua_pushnil(L);
         lua_pushstring(L, "HttpPost: request failed");
         return 2;
     }
-    lua_pushlstring(L, res->body.data(), res->body.size());
+    lua_pushlstring(L, res.body.data(), res.body.size());
     return 1;
 }
 
 static int unc_httpget(lua_State *L) {
     std::string url = luaL_checkstring(L, 1);
-    std::string base, path;
-    if (!unc_split_url(url, base, path)) {
+    std::string err;
+    if (!unc_url_has_supported_scheme(url, err)) {
         lua_pushnil(L);
-        lua_pushstring(L, "HttpGet: URL must include a scheme");
+        lua_pushstring(L, err == "missing scheme" ? "HttpGet: URL must include a scheme"
+                                                  : "HttpGet: unsupported URL scheme or host");
         return 2;
     }
-    httplib::Client cli(base.c_str());
-    if (!cli.is_valid()) {
-        lua_pushnil(L);
-        lua_pushstring(L, "HttpGet: unsupported URL scheme or host");
-        return 2;
-    }
-    cli.set_follow_location(true);
-    cli.set_connection_timeout(5);
-    cli.set_read_timeout(15);
-    cli.set_write_timeout(15);
-    httplib::Result res = cli.Get(path.c_str());
-    if (!res) {
+    HttpResult res = unc_http_perform("GET", url, {}, "", "");
+    if (!res.gotResponse) {
         lua_pushnil(L);
         lua_pushstring(L, "HttpGet: request failed");
         return 2;
     }
-    lua_pushlstring(L, res->body.data(), res->body.size());
+    lua_pushlstring(L, res.body.data(), res.body.size());
     return 1;
 }
 

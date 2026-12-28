@@ -291,3 +291,30 @@ whether luau_load env=0 arg is correct for this build.
 - Pushed with all current sources (exploit.mm, lstate.h, unc/debuglog/hook/
   main/offsets, NOTES/RE docs) as one Git Data API commit; built via Actions
   artifact executor-ipa; saved as nthv20.ipa and copied to Q:\nthv20.ipa.
+
+
+## Session 14 - nthv22: part crash / https / small blob / loadstring
+
+- Test results on nthv21 build (nthv20.ipa): Test A (PlayerGui lookup)
+  and Test C (green Frame/TextLabel) render; Test B 20x20x20 Part at
+  workspace crashes; request(https) fails `'https' scheme is not
+  supported.`; loadstring("return 1+1")() loads padded 396B blob and then
+  hangs.
+- compile_script: removed threshold=280 source padding entirely. Exact
+  compiled bytecode is passed to loader. Blobs <0x118 take 0x24A9D7C early
+  return code 1, mapped to PASS by gate 0x24A9AC4 (codes 0/1/2/11 pass,
+  3..10 fail). Larger blobs keep exact-first / trailer=1 retry.
+- execute_script: non-yielding scripts now run synchronously through
+  Roblox's own cached pcall on the main thread instead of task.defer on a
+  scheduler temp thread (that temp context could build 2D UI but crashed
+  when mutating Workspace Parts). defer remains for wait/yield scripts.
+- HTTP: replaced httplib (plain HTTP only) with NSURLSession synchronous
+  helper in unc.mm (ephemeral session, private delegate queue + semaphore,
+  timeout, finishTasksAndInvalidate). Supports http/https for request,
+  HttpGet, HttpPost; preserves StatusCode/ResponseCode/Body/StatusMessage/
+  Success/Headers and nil+error conventions.
+- loadstring/loadfile: removed duplicate apply_loaded_closure_caps call
+  (rbx_load already applies once); small 67B blob now loads at exact size
+  with trailer=0.
+- Fixed stale gate comment in offsets.h/exploit.mm (0/1/2/11 pass, 3..10
+  fail). Next build pushed as nthv22.ipa.
